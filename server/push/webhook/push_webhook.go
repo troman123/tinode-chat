@@ -163,9 +163,18 @@ func (h *webhookPush) run() {
 	for {
 		select {
 		case receipt := <-h.input:
+			// Success-path observability. Without it the adapter is silent unless
+			// delivery fails, so "no log" cannot distinguish "never invoked" from
+			// "worked fine" -- which is exactly what stalled the 2026-08-21
+			// Production diagnosis: every checkable stage looked correct while no
+			// device push ever arrived. Counts only: no user, topic, device or
+			// binding identifier is printed.
+			logs.Info.Println("webhook push: receipt received, recipients:", len(receipt.To))
 			if err := h.deliver(receipt); err != nil {
 				// Endpoint, Authorization, device IDs and receipt data are intentionally omitted.
 				logs.Warn.Println("webhook push: delivery failed:", errorCode(err))
+			} else {
+				logs.Info.Println("webhook push: delivered")
 			}
 		case <-h.channel:
 			// Device/channel registration remains Tinode's store concern. This adapter
@@ -218,7 +227,14 @@ func (h *webhookPush) deliver(receipt *push.Receipt) error {
 	if err != nil {
 		return errors.New("device_store")
 	}
-	body, err := json.Marshal(buildEnvelope(receipt, devices))
+	env := buildEnvelope(receipt, devices)
+	// Recipients can be dropped here even when the receipt was well formed: a user
+	// with no registered device, or one whose devices all appear in the delivered
+	// set, yields an empty list. Distinguishing that from a transport failure needs
+	// its own reading. Counts only, never the identifiers themselves.
+	logs.Info.Println("webhook push: envelope built, users:", len(receipt.To),
+		"recipients:", len(env.Recipients))
+	body, err := json.Marshal(env)
 	if err != nil {
 		return errors.New("encode")
 	}
