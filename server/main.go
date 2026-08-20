@@ -47,6 +47,7 @@ import (
 	_ "github.com/tinode/chat/server/push/fcm"
 	_ "github.com/tinode/chat/server/push/stdout"
 	_ "github.com/tinode/chat/server/push/tnpg"
+	_ "github.com/tinode/chat/server/push/webhook"
 
 	"github.com/tinode/chat/server/store"
 
