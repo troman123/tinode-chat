@@ -339,3 +339,104 @@ func TestGetDeletedEntriesReturnsHasMore(t *testing.T) {
 			len(entries), len(ranges), maxID, hasMore)
 	}
 }
+
+type atomicHighWaterAdapter struct {
+	strictDeleteAdapter
+	commitHighWater bool
+	commitTopicSave bool
+	topicUpdateErr  error
+	subsUpdateErr   error
+}
+
+func (a *atomicHighWaterAdapter) MessageSave(msg *types.Message) error {
+	a.saveCallOrder = append(a.saveCallOrder, "MessageSave")
+	if a.saveErr != nil {
+		return a.saveErr
+	}
+	if a.commitTopicSave && msg.GetAtomicTopicUpdate() {
+		msg.SetTopicUpdated(true)
+	}
+	return nil
+}
+
+func (a *atomicHighWaterAdapter) TopicUpdateOnMessage(topic string, msg *types.Message) error {
+	a.saveCallOrder = append(a.saveCallOrder, "TopicUpdateOnMessage")
+	return a.topicUpdateErr
+}
+
+func (a *atomicHighWaterAdapter) MessageDeleteList(topic string, toDel *types.DelMessage) error {
+	a.toDel = toDel
+	if a.returnErr != nil {
+		return a.returnErr
+	}
+	if toDel != nil {
+		toDel.SetActualRanges(a.actualRanges)
+		if a.commitHighWater && toDel.GetUpdateHighWaterMarks() {
+			toDel.SetHighWaterUpdated(true)
+		}
+	}
+	return nil
+}
+
+func (a *atomicHighWaterAdapter) TopicUpdate(topic string, update map[string]any) error {
+	a.topicUpdated++
+	return a.topicUpdateErr
+}
+
+func (a *atomicHighWaterAdapter) SubsUpdate(topic string, user types.Uid, update map[string]any) error {
+	a.subsUpdated++
+	return a.subsUpdateErr
+}
+
+func TestDeleteListDetailedTransactionalHighWaterMarks(t *testing.T) {
+	t.Run("skips_separate_updates_when_committed_in_tx", func(t *testing.T) {
+		a := &atomicHighWaterAdapter{
+			strictDeleteAdapter: strictDeleteAdapter{actualRanges: []types.Range{{Low: 5}}},
+			commitHighWater:     true,
+		}
+		withStore(t, a, nil)
+
+		res, err := Messages.DeleteListDetailed("p2pTest", 2, types.ZeroUid, 0,
+			types.Uid(1), types.Uid(1), []types.Range{{Low: 5}},
+			&types.DeleteListOpts{RejectEmptyHardDelete: true})
+		if err != nil || res == nil || res.DelId != 2 {
+			t.Fatalf("unexpected result: res=%+v err=%v", res, err)
+		}
+		if !a.toDel.GetUpdateHighWaterMarks() {
+			t.Fatal("DeleteListDetailed must request in-tx high-water mark update")
+		}
+		if a.topicUpdated != 0 || a.subsUpdated != 0 {
+			t.Fatalf("expected 0 fallback TopicUpdate/SubsUpdate calls, got %d/%d", a.topicUpdated, a.subsUpdated)
+		}
+	})
+
+	t.Run("falls_back_when_adapter_does_not_update_in_tx", func(t *testing.T) {
+		a := &atomicHighWaterAdapter{
+			strictDeleteAdapter: strictDeleteAdapter{actualRanges: []types.Range{{Low: 5}}},
+			commitHighWater:     false,
+		}
+		withStore(t, a, nil)
+
+		if _, err := Messages.DeleteListDetailed("p2pTest", 2, types.ZeroUid, 0,
+			types.Uid(1), types.Uid(1), []types.Range{{Low: 5}},
+			&types.DeleteListOpts{RejectEmptyHardDelete: true}); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if a.topicUpdated != 1 || a.subsUpdated != 1 {
+			t.Fatalf("expected fallback TopicUpdate/SubsUpdate=1/1, got %d/%d", a.topicUpdated, a.subsUpdated)
+		}
+	})
+}
+
+func TestMessageSaveAtomicTopicUpdateSkipsRedundantCall(t *testing.T) {
+	a := &atomicHighWaterAdapter{commitTopicSave: true}
+	withStore(t, a, nil)
+
+	err, _ := Messages.Save(newMessage(), nil, false)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(a.saveCallOrder) != 1 || a.saveCallOrder[0] != "MessageSave" {
+		t.Fatalf("expected only atomic MessageSave call, got %v", a.saveCallOrder)
+	}
+}

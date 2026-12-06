@@ -2639,30 +2639,80 @@ func extractRefIDFromHead(head t.KVMap, headerKey string) string {
 	return truncateRefID(s)
 }
 
-func parseReplaceString(s string) int {
-	if len(s) < 2 || s[0] != ':' {
-		return 0
+const maxEditChainDepth = 64
+
+// replaceTargetSQL builds a Postgres SQL expression that parses head->>'replace'
+// into a positive int32 seqid, matching both canonical ":123" and legacy non-canonical
+// strings such as ":0123", ":+123", or ": 123 ". Values > 9 digits or invalid evaluate
+// to 0 so casting to int can never overflow.
+func replaceTargetSQL(alias string) string {
+	h := "head"
+	if alias != "" {
+		h = alias + ".head"
 	}
-	seq, err := strconv.Atoi(s[1:])
-	if err != nil || seq <= 0 {
-		return 0
-	}
-	return seq
+	return fmt.Sprintf(`CASE
+		WHEN %s IS NOT NULL
+		 AND (%s->>'replace') ~ '^:[[:space:]]*\+{0,1}0*[1-9][0-9]{0,8}[[:space:]]*$'
+		THEN btrim(regexp_replace(%s->>'replace', '^:[[:space:]]*\+{0,1}0*', ''))::int
+		ELSE 0
+	END`, h, h, h)
 }
 
-func parseReplaceSeqFromHead(head t.KVMap) int {
+// parseReplaceString parses a replace header string using the exact same grammar as
+// replaceTargetSQL. Returns (seq, true) on valid positive target, (0, false) otherwise.
+func parseReplaceString(s string) (int, bool) {
+	if len(s) < 2 || s[0] != ':' {
+		return 0, false
+	}
+	rest := strings.TrimSpace(s[1:])
+	if len(rest) == 0 {
+		return 0, false
+	}
+	if rest[0] == '+' {
+		rest = rest[1:]
+	}
+	if len(rest) == 0 {
+		return 0, false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+	}
+	rest = strings.TrimLeft(rest, "0")
+	if len(rest) == 0 || len(rest) > 9 {
+		return 0, false
+	}
+	seq, err := strconv.Atoi(rest)
+	if err != nil || seq <= 0 {
+		return 0, false
+	}
+	return seq, true
+}
+
+// parseReplaceHead inspects head["replace"]. If absent/nil/empty it returns (0, false, nil).
+// If present and valid it returns (seq, true, nil). If present and malformed (non-string,
+// non-numeric, zero, negative, or > 9 digits) it returns (0, true, t.ErrMalformed).
+func parseReplaceHead(head t.KVMap) (int, bool, error) {
 	if head == nil {
-		return 0
+		return 0, false, nil
 	}
 	raw, ok := head["replace"]
 	if !ok || raw == nil {
-		return 0
+		return 0, false, nil
 	}
 	s, ok := raw.(string)
 	if !ok {
-		return 0
+		return 0, true, t.ErrMalformed
 	}
-	return parseReplaceString(s)
+	if s == "" {
+		return 0, false, nil
+	}
+	seq, valid := parseReplaceString(s)
+	if !valid {
+		return 0, true, t.ErrMalformed
+	}
+	return seq, true, nil
 }
 
 func isRefDupe(err error) bool {
@@ -2673,11 +2723,77 @@ func isRefDupe(err error) bool {
 	return isDupe(err) && strings.Contains(err.Error(), "messages_topic_ref_id_uniq")
 }
 
+// resolveCanonicalRootForRecall walks upward from startSeq (whose parsed replace target is
+// firstTarget) to find the canonical root seqid, handling nested chains, non-canonical replace
+// strings, cycles, and deleted legacy intermediates.
+func resolveCanonicalRootForRecall(ctx context.Context, tx pgx.Tx, topic string, startSeq, firstTarget int) (int, error) {
+	if firstTarget <= 0 {
+		return startSeq, nil
+	}
+	replaceExpr := replaceTargetSQL("")
+	visited := map[int]struct{}{startSeq: {}}
+	cur := firstTarget
+	prev := startSeq
+	for hop := 0; hop < maxEditChainDepth; hop++ {
+		if _, seen := visited[cur]; seen {
+			return prev, nil
+		}
+		visited[cur] = struct{}{}
+
+		var (
+			rowDeletedAt *time.Time
+			nextTarget   int
+		)
+		err := tx.QueryRow(ctx,
+			`SELECT deletedat, `+replaceExpr+` FROM messages WHERE topic=$1 AND seqid=$2`,
+			topic, cur).Scan(&rowDeletedAt, &nextTarget)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				var dlRoot int
+				if dlErr := tx.QueryRow(ctx,
+					`SELECT root_seq FROM dellog WHERE topic=$1 AND deletedfor=0 AND low <= $2 AND hi > $2 ORDER BY delid DESC LIMIT 1`,
+					topic, cur).Scan(&dlRoot); dlErr == nil && dlRoot > 0 {
+					return dlRoot, nil
+				}
+				return prev, nil
+			}
+			return 0, err
+		}
+		if rowDeletedAt != nil {
+			var dlRoot int
+			if dlErr := tx.QueryRow(ctx,
+				`SELECT root_seq FROM dellog WHERE topic=$1 AND deletedfor=0 AND low <= $2 AND hi > $2 ORDER BY delid DESC LIMIT 1`,
+				topic, cur).Scan(&dlRoot); dlErr == nil && dlRoot > 0 {
+				return dlRoot, nil
+			}
+			return cur, nil
+		}
+		if nextTarget <= 0 {
+			return cur, nil
+		}
+		prev = cur
+		cur = nextTarget
+	}
+	return prev, nil
+}
+
 // Messages
-func (a *adapter) MessageSave(msg *t.Message) error {
+func (a *adapter) MessageSave(msg *t.Message) (err error) {
 	replaceSeq := 0
 	if msg.GetRejectReplaceOfDeleted() {
-		replaceSeq = parseReplaceSeqFromHead(msg.Head)
+		var hasReplace bool
+		replaceSeq, hasReplace, err = parseReplaceHead(msg.Head)
+		if err != nil {
+			return err
+		}
+		if hasReplace {
+			if replaceSeq == msg.SeqId {
+				return t.ErrMalformed
+			}
+			if replaceSeq > msg.SeqId && msg.SeqId > 0 {
+				return t.ErrNotFound
+			}
+		}
 	}
 	refID := ""
 	if msg.GetUniqueRefHeader() && msg.GetRefHeader() != "" {
@@ -2685,15 +2801,16 @@ func (a *adapter) MessageSave(msg *t.Message) error {
 	}
 
 	fromInt := store.DecodeUid(t.ParseUid(msg.From))
+	atomicTopic := msg.GetAtomicTopicUpdate()
 
-	if replaceSeq > 0 {
+	if replaceSeq > 0 || atomicTopic {
 		ctx, cancel := a.getContextForTx()
 		if cancel != nil {
 			defer cancel()
 		}
-		tx, err := a.db.BeginTx(ctx, pgx.TxOptions{})
-		if err != nil {
-			return err
+		tx, txErr := a.db.BeginTx(ctx, pgx.TxOptions{})
+		if txErr != nil {
+			return txErr
 		}
 		defer func() {
 			if err != nil {
@@ -2701,25 +2818,100 @@ func (a *adapter) MessageSave(msg *t.Message) error {
 			}
 		}()
 
-		// Root-First FOR UPDATE lock serializes concurrent edits and recalls without deadlock.
-		var targetFrom int64
-		var targetDeletedAt *time.Time
-		err = tx.QueryRow(ctx,
-			`SELECT "from", deletedat FROM messages WHERE topic=$1 AND seqid=$2 FOR UPDATE`,
-			msg.Topic, replaceSeq).Scan(&targetFrom, &targetDeletedAt)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				err = t.ErrNotFound
+		if replaceSeq > 0 {
+			// 1. Non-locking ancestor walk to discover the canonical root and full chain.
+			replaceExpr := replaceTargetSQL("")
+			visited := map[int]struct{}{}
+			ancestors := make([]int, 0, 4)
+			cur := replaceSeq
+			rootSeq := 0
+			for hop := 0; hop < maxEditChainDepth; hop++ {
+				if _, seen := visited[cur]; seen {
+					err = t.ErrMalformed
+					return err
+				}
+				visited[cur] = struct{}{}
+
+				var (
+					ancDeletedAt *time.Time
+					nextTarget   int
+				)
+				err = tx.QueryRow(ctx,
+					`SELECT deletedat, `+replaceExpr+` FROM messages WHERE topic=$1 AND seqid=$2`,
+					msg.Topic, cur).Scan(&ancDeletedAt, &nextTarget)
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						var dlExists int
+						if dlErr := tx.QueryRow(ctx,
+							`SELECT 1 FROM dellog WHERE topic=$1 AND deletedfor=0 AND low <= $2 AND hi > $2 LIMIT 1`,
+							msg.Topic, cur).Scan(&dlExists); dlErr == nil {
+							err = t.ErrTargetDeleted
+						} else {
+							err = t.ErrNotFound
+						}
+					}
+					return err
+				}
+				if ancDeletedAt != nil {
+					err = t.ErrTargetDeleted
+					return err
+				}
+				ancestors = append(ancestors, cur)
+				if nextTarget <= 0 {
+					rootSeq = cur
+					break
+				}
+				cur = nextTarget
 			}
-			return err
-		}
-		if targetDeletedAt != nil {
-			err = t.ErrTargetDeleted
-			return err
-		}
-		if targetFrom != fromInt {
-			err = t.ErrPermissionDenied
-			return err
+			if rootSeq <= 0 {
+				err = t.ErrMalformed
+				return err
+			}
+
+			// 2. Consistent Root-First FOR UPDATE locking: lock canonical root FIRST, then
+			// any intermediate ancestors in ascending seqid order (matching recall lock order).
+			lockOrder := make([]int, 0, len(ancestors))
+			lockOrder = append(lockOrder, rootSeq)
+			otherAnc := make([]int, 0, len(ancestors)-1)
+			for _, seq := range ancestors {
+				if seq != rootSeq {
+					otherAnc = append(otherAnc, seq)
+				}
+			}
+			sort.Ints(otherAnc)
+			lockOrder = append(lockOrder, otherAnc...)
+
+			for idx, seq := range lockOrder {
+				var (
+					targetFrom      int64
+					targetDeletedAt *time.Time
+					targetNext      int
+				)
+				err = tx.QueryRow(ctx,
+					`SELECT "from", deletedat, `+replaceExpr+` FROM messages WHERE topic=$1 AND seqid=$2 FOR UPDATE`,
+					msg.Topic, seq).Scan(&targetFrom, &targetDeletedAt, &targetNext)
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						err = t.ErrNotFound
+					}
+					return err
+				}
+				if targetDeletedAt != nil {
+					err = t.ErrTargetDeleted
+					return err
+				}
+				if targetFrom != fromInt {
+					err = t.ErrPermissionDenied
+					return err
+				}
+				if idx == 0 && targetNext > 0 {
+					err = t.ErrMalformed
+					return err
+				}
+			}
+
+			// 3. Canonicalize head["replace"] to the canonical root ":<rootSeq>".
+			msg.Head["replace"] = ":" + strconv.Itoa(rootSeq)
 		}
 
 		var id int
@@ -2740,10 +2932,21 @@ func (a *adapter) MessageSave(msg *t.Message) error {
 			}
 			return err
 		}
+
+		if atomicTopic {
+			if _, err = tx.Exec(ctx, "UPDATE topics SET seqid=$1,touchedat=$2 WHERE name=$3",
+				msg.SeqId, msg.CreatedAt, msg.Topic); err != nil {
+				return err
+			}
+		}
+
 		if err = tx.Commit(ctx); err != nil {
 			return err
 		}
 		msg.SetUid(t.Uid(id))
+		if atomicTopic {
+			msg.SetTopicUpdated(true)
+		}
 		return nil
 	}
 
@@ -2754,7 +2957,6 @@ func (a *adapter) MessageSave(msg *t.Message) error {
 	// store assignes message ID, but we don't use it. Message IDs are not used anywhere.
 	// Using a sequential ID provided by the database.
 	var id int
-	var err error
 	if refID != "" {
 		err = a.db.QueryRow(ctx,
 			`INSERT INTO messages(createdAt,updatedAt,seqid,topic,"from",head,content,ref_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
@@ -3113,9 +3315,10 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 		return t.ErrNotFound
 	}
 
+	replaceExprM := replaceTargetSQL("m")
 	rSql, rArgs := common.RangesToSql(toDel.SeqIdRanges)
 	discQuery, discArgs := expandQuery(
-		`SELECT m.seqid, m."from", m.createdat, m.deletedat, COALESCE(m.head->>'replace', '')
+		`SELECT m.seqid, m."from", m.createdat, m.deletedat, `+replaceExprM+`
 		   FROM messages AS m
 		  WHERE m.topic = ? AND m.seqid `+rSql+`
 		  ORDER BY m.seqid ASC`,
@@ -3126,16 +3329,16 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 		return err
 	}
 	type discRow struct {
-		seqID      int
-		from       int64
-		createdAt  time.Time
-		deletedAt  *time.Time
-		replaceStr string
+		seqID         int
+		from          int64
+		createdAt     time.Time
+		deletedAt     *time.Time
+		replaceTarget int
 	}
 	var discovered []discRow
 	for rows.Next() {
 		var r discRow
-		if err = rows.Scan(&r.seqID, &r.from, &r.createdAt, &r.deletedAt, &r.replaceStr); err != nil {
+		if err = rows.Scan(&r.seqID, &r.from, &r.createdAt, &r.deletedAt, &r.replaceTarget); err != nil {
 			rows.Close()
 			return err
 		}
@@ -3165,13 +3368,23 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 		return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
 	}
 
+	senderOnly := toDel.GetDeleteForSender()
+	var senderInt int64
+	if senderOnly != nil {
+		senderInt = store.DecodeUid(*senderOnly)
+	}
+
+	// Resolve canonical root for every discovered live row (handles arbitrary nesting,
+	// non-canonical replace strings, and legacy partially-deleted chains).
 	rootSet := map[int]struct{}{}
+	requestedLiveByRoot := map[int][]discRow{}
 	for _, r := range liveRows {
-		rootSeq := parseReplaceString(r.replaceStr)
-		if rootSeq <= 0 {
-			rootSeq = r.seqID
+		rootSeq, rErr := resolveCanonicalRootForRecall(ctx, tx, topic, r.seqID, r.replaceTarget)
+		if rErr != nil {
+			return rErr
 		}
 		rootSet[rootSeq] = struct{}{}
+		requestedLiveByRoot[rootSeq] = append(requestedLiveByRoot[rootSeq], r)
 	}
 	for _, r := range deletedRows {
 		var rootSeq int
@@ -3190,23 +3403,38 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 	}
 	sort.Ints(roots)
 
-	senderOnly := toDel.GetDeleteForSender()
 	if senderOnly != nil && len(roots) > 1 {
 		return t.ErrMultiRootRecall
 	}
 
-	var senderInt int64
-	if senderOnly != nil {
-		senderInt = store.DecodeUid(*senderOnly)
-	}
 	newerThan := toDel.GetNewerThan()
 	refHeader := toDel.GetRefHeader()
 
 	chainSeqSet := map[int]struct{}{}
 	refID := ""
 
+	recursiveDescQuery := `WITH RECURSIVE chain(seqid, path) AS (
+		SELECT $2::int, ARRAY[$2::int]
+		UNION ALL
+		SELECT m.seqid, c.path || m.seqid
+		  FROM messages m
+		  JOIN chain c ON (` + replaceExprM + `) = c.seqid
+		 WHERE m.topic = $1
+		   AND m.deletedat IS NULL
+		   AND NOT (m.seqid = ANY(c.path))
+		   AND array_length(c.path, 1) < ` + strconv.Itoa(maxEditChainDepth) + `
+	)
+	SELECT m.seqid, m."from", COALESCE(m.ref_id, ''),
+	       CASE WHEN $3 <> '' AND m.head IS NOT NULL THEN COALESCE(m.head->>$3, '') ELSE '' END
+	  FROM messages m
+	 WHERE m.topic = $1
+	   AND m.seqid IN (SELECT seqid FROM chain WHERE seqid <> $2)
+	   AND m.deletedat IS NULL
+	 ORDER BY m.seqid ASC
+	 FOR UPDATE`
+
 	for _, rootSeq := range roots {
-		// 1. Root-First FOR UPDATE lock.
+		// 1. Consistent Root-First FOR UPDATE lock on canonical root.
 		var (
 			rSeq       int
 			rFrom      int64
@@ -3228,19 +3456,92 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 			}
 			return err
 		}
+
+		// 2. Lock ALL live descendants recursively in ascending seqid order.
+		childRows, err := tx.Query(ctx, recursiveDescQuery, topic, rootSeq, refHeader)
+		if err != nil {
+			return err
+		}
+		type descRow struct {
+			seqID   int
+			from    int64
+			refID   string
+			headRef string
+		}
+		var descendants []descRow
+		for childRows.Next() {
+			var d descRow
+			if err = childRows.Scan(&d.seqID, &d.from, &d.refID, &d.headRef); err != nil {
+				childRows.Close()
+				return err
+			}
+			descendants = append(descendants, d)
+		}
+		if err = childRows.Err(); err != nil {
+			childRows.Close()
+			return err
+		}
+		childRows.Close()
+
 		if rDeletedAt != nil {
-			if len(roots) == 1 {
-				return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
+			// If no live descendants remain, a concurrent recall deleted the entire chain.
+			if len(descendants) == 0 {
+				if len(roots) == 1 {
+					return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
+				}
+				continue
+			}
+			// Legacy partially-deleted chain where root was deleted earlier but orphan live edits
+			// remain: validate root ownership via dellog.actor, requested-row ownership, and root age.
+			if senderOnly != nil {
+				var dlActor int64
+				dlErr := tx.QueryRow(ctx,
+					`SELECT actor FROM dellog WHERE topic=$1 AND deletedfor=0 AND low <= $2 AND hi > $2 ORDER BY delid DESC LIMIT 1`,
+					topic, rootSeq).Scan(&dlActor)
+				if dlErr != nil || dlActor == 0 || dlActor != senderInt {
+					return t.ErrPermissionDenied
+				}
+				for _, reqRow := range requestedLiveByRoot[rootSeq] {
+					if reqRow.from != senderInt {
+						return t.ErrPermissionDenied
+					}
+				}
+			}
+			if newerThan != nil && !rCreatedAt.After(*newerThan) {
+				return t.ErrDelAge
+			}
+			if refID == "" && rRefID != "" {
+				refID = truncateRefID(rRefID)
+			}
+			for _, d := range descendants {
+				if senderOnly != nil && d.from != senderInt {
+					continue
+				}
+				chainSeqSet[d.seqID] = struct{}{}
+				if refID == "" {
+					if d.refID != "" {
+						refID = truncateRefID(d.refID)
+					} else if d.headRef != "" {
+						refID = truncateRefID(d.headRef)
+					}
+				}
 			}
 			continue
 		}
 
-		// 2. Ownership check BEFORE age check.
-		if senderOnly != nil && rFrom != senderInt {
-			return t.ErrPermissionDenied
+		// 3. Ownership check BEFORE age check (both canonical root and explicitly requested rows).
+		if senderOnly != nil {
+			if rFrom != senderInt {
+				return t.ErrPermissionDenied
+			}
+			for _, reqRow := range requestedLiveByRoot[rootSeq] {
+				if reqRow.from != senderInt {
+					return t.ErrPermissionDenied
+				}
+			}
 		}
 
-		// 3. Age check anchored to root message createdat.
+		// 4. Age check anchored to canonical root message createdat.
 		if newerThan != nil && !rCreatedAt.After(*newerThan) {
 			return t.ErrDelAge
 		}
@@ -3254,39 +3555,20 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 			}
 		}
 
-		// 4. Lock all live child edit rows of rootSeq in seqid ASC order.
-		childRows, err := tx.Query(ctx,
-			`SELECT seqid, COALESCE(ref_id, ''),
-			        CASE WHEN $3 <> '' AND head IS NOT NULL THEN COALESCE(head->>$3, '') ELSE '' END
-			   FROM messages
-			  WHERE topic=$1 AND head IS NOT NULL AND head->>'replace'=$2 AND deletedat IS NULL
-			  ORDER BY seqid ASC
-			  FOR UPDATE`,
-			topic, ":"+strconv.Itoa(rootSeq), refHeader)
-		if err != nil {
-			return err
-		}
-		for childRows.Next() {
-			var cSeq int
-			var cRefID, cHeadRef string
-			if err = childRows.Scan(&cSeq, &cRefID, &cHeadRef); err != nil {
-				childRows.Close()
-				return err
+		for _, d := range descendants {
+			if senderOnly != nil && d.from != senderInt {
+				// Never allow a non-owner to erase a legacy forged child authored by another user.
+				continue
 			}
-			chainSeqSet[cSeq] = struct{}{}
+			chainSeqSet[d.seqID] = struct{}{}
 			if refID == "" {
-				if cRefID != "" {
-					refID = truncateRefID(cRefID)
-				} else if cHeadRef != "" {
-					refID = truncateRefID(cHeadRef)
+				if d.refID != "" {
+					refID = truncateRefID(d.refID)
+				} else if d.headRef != "" {
+					refID = truncateRefID(d.headRef)
 				}
 			}
 		}
-		if err = childRows.Err(); err != nil {
-			childRows.Close()
-			return err
-		}
-		childRows.Close()
 	}
 
 	if len(chainSeqSet) == 0 {
@@ -3335,6 +3617,16 @@ func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel
 		if _, err = tx.Exec(ctx,
 			"INSERT INTO dellog(topic,deletedfor,delid,low,hi,actor,root_seq,ref_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
 			topic, int64(0), toDel.DelId, rng.Low, hi, actorInt, recordedRootSeq, refID); err != nil {
+			return err
+		}
+	}
+
+	// Atomically advance topics.delid and subscriptions.delid inside the same transaction.
+	if toDel.GetUpdateHighWaterMarks() && toDel.DelId > 0 {
+		if _, err = tx.Exec(ctx, "UPDATE topics SET delid=$1 WHERE name=$2", toDel.DelId, topic); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "UPDATE subscriptions SET delid=$1 WHERE topic=$2", toDel.DelId, topic); err != nil {
 			return err
 		}
 	}
@@ -3460,6 +3752,18 @@ func messageDeleteList(ctx context.Context, tx pgx.Tx, topic string, toDel *t.De
 		}
 	}
 
+	if err == nil && toDel.GetUpdateHighWaterMarks() && toDel.DelId > 0 {
+		if _, err = tx.Exec(ctx, "UPDATE topics SET delid=$1 WHERE name=$2", toDel.DelId, topic); err != nil {
+			return err
+		}
+		if forUser == 0 {
+			_, err = tx.Exec(ctx, "UPDATE subscriptions SET delid=$1 WHERE topic=$2", toDel.DelId, topic)
+		} else {
+			_, err = tx.Exec(ctx, "UPDATE subscriptions SET delid=$1 WHERE topic=$2 AND userid=$3",
+				toDel.DelId, topic, forUser)
+		}
+	}
+
 	return err
 }
 
@@ -3484,7 +3788,13 @@ func (a *adapter) MessageDeleteList(topic string, toDel *t.DelMessage) (err erro
 		return err
 	}
 
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if toDel != nil && toDel.GetUpdateHighWaterMarks() {
+		toDel.SetHighWaterUpdated(true)
+	}
+	return nil
 }
 
 func deviceHasher(deviceID string) string {

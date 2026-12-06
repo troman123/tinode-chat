@@ -687,17 +687,21 @@ var Messages MessagesPersistenceInterface
 func (messagesMapper) Save(msg *types.Message, attachmentURLs []string, readBySender bool) (error, bool) {
 	msg.InitTimes()
 	msg.SetUid(Store.GetUid())
-	// Save message before updating topic's SeqId so validation rejections (e.g. 409
-	// target_deleted or duplicate_ref) do not advance topics.seqid in the database.
+	// Request transactional messages + topics.seqid update from adapters that support it
+	// (e.g. Postgres) so neither validation rejection (409) nor partial DB failure can
+	// diverge messages and topics.seqid.
+	msg.SetAtomicTopicUpdate(true)
 	err := adp.MessageSave(msg)
 	if err != nil {
 		return err, false
 	}
 
-	// Increment topic's or user's SeqId
-	err = adp.TopicUpdateOnMessage(msg.Topic, msg)
-	if err != nil {
-		return err, false
+	// Fallback for adapters/mocks that do not commit TopicUpdateOnMessage inside MessageSave.
+	if !msg.GetTopicUpdated() {
+		err = adp.TopicUpdateOnMessage(msg.Topic, msg)
+		if err != nil {
+			return err, false
+		}
 	}
 
 	markedReadBySender := false
@@ -815,6 +819,9 @@ func (messagesMapper) DeleteListDetailed(topic string, delID int, forUser types.
 			toDel.SetRejectEmptyHardDelete(opts.RejectEmptyHardDelete)
 			toDel.SetRefHeader(opts.RefHeader)
 		}
+		// Update topics.delid and subscriptions.delid inside the same DB transaction as
+		// messages/dellog when supported by the adapter.
+		toDel.SetUpdateHighWaterMarks(true)
 	}
 
 	err := adp.MessageDeleteList(topic, toDel)
@@ -842,13 +849,15 @@ func (messagesMapper) DeleteListDetailed(topic string, delID int, forUser types.
 		if toDel != nil && toDel.GetRejectEmptyHardDelete() && len(deletedRanges) == 0 {
 			return nil, types.ErrNotFound
 		}
-		// Record ID of the delete transaction
-		if err = adp.TopicUpdate(topic, map[string]any{"DelId": delID}); err != nil {
-			return nil, err
-		}
-		// Soft-deleting updates one subscription, hard-deleting updates all.
-		if err = adp.SubsUpdate(topic, forUser, map[string]any{"DelId": delID}); err != nil {
-			return nil, err
+		if toDel == nil || !toDel.GetHighWaterUpdated() {
+			// Fallback for adapters/mocks that did not update high-water marks inside the transaction.
+			if err = adp.TopicUpdate(topic, map[string]any{"DelId": delID}); err != nil {
+				return nil, err
+			}
+			// Soft-deleting updates one subscription, hard-deleting updates all.
+			if err = adp.SubsUpdate(topic, forUser, map[string]any{"DelId": delID}); err != nil {
+				return nil, err
+			}
 		}
 	}
 

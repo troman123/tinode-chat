@@ -1069,6 +1069,8 @@ func (t *Topic) saveAndBroadcastMessage(msg *ClientComMessage, asUid types.Uid, 
 				msg.sess.queueOut(ErrPermissionDenied(msg.Id, t.original(asUid), msg.Timestamp))
 			case types.ErrNotFound:
 				msg.sess.queueOut(ErrNotFound(msg.Id, t.original(asUid), msg.Timestamp))
+			case types.ErrMalformed:
+				msg.sess.queueOut(ErrMalformed(msg.Id, t.original(asUid), msg.Timestamp))
 			default:
 				msg.sess.queueOut(ErrUnknown(msg.Id, t.original(asUid), msg.Timestamp))
 			}
@@ -3514,6 +3516,25 @@ func (t *Topic) replyDelMsg(sess *Session, asUid types.Uid, asChan bool, msg *Cl
 			ctrlParams["root_seq"] = res.RootSeq
 		}
 		sess.queueOut(NoErrParamsReply(msg, now, ctrlParams))
+		return nil
+	}
+
+	if !del.Hard && globals.rejectEmptyHardDelete {
+		// In strict mode, soft deletes also update dellog + topics.delid + subscriptions.delid
+		// atomically inside one DB transaction via DeleteListDetailed.
+		if _, delErr := store.Messages.DeleteListDetailed(
+			t.name, t.delID+1, forUser, 0, types.ZeroUid, asUid, ranges,
+			&types.DeleteListOpts{RejectEmptyHardDelete: false}); delErr != nil {
+			sess.queueOut(ErrUnknownReply(msg, now))
+			return delErr
+		}
+		t.delID++
+		dr := rangeDeserialize(ranges)
+		pud := t.perUser[asUid]
+		pud.delID = t.delID
+		t.perUser[asUid] = pud
+		t.presPubMessageDelete(asUid, pud.modeGiven&pud.modeWant, t.delID, dr, sess.sid)
+		sess.queueOut(NoErrParamsReply(msg, now, map[string]int{"del": t.delID}))
 		return nil
 	}
 

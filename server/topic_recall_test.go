@@ -254,6 +254,7 @@ func TestSaveAndBroadcastMessageConflictMappings(t *testing.T) {
 	}{
 		{"target_deleted", types.ErrTargetDeleted, http.StatusConflict, "target_deleted"},
 		{"duplicate_ref", types.ErrDuplicateRef, http.StatusConflict, "duplicate_ref"},
+		{"malformed_replace", types.ErrMalformed, http.StatusBadRequest, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			helper := TopicTestHelper{}
@@ -277,7 +278,7 @@ func TestSaveAndBroadcastMessageConflictMappings(t *testing.T) {
 			if ctrl.Code != tc.wantCode {
 				t.Fatalf("got code %d, want %d", ctrl.Code, tc.wantCode)
 			}
-			if ctrl.Params.(map[string]any)["what"] != tc.wantWhat {
+			if tc.wantWhat != "" && ctrl.Params.(map[string]any)["what"] != tc.wantWhat {
 				t.Fatalf("got what=%v, want %s", ctrl.Params, tc.wantWhat)
 			}
 		})
@@ -322,4 +323,26 @@ func TestReplyGetDelStrictSnapshotAndEntries(t *testing.T) {
 	if len(meta.Del.Entries) != 2 || !meta.Del.Entries[0].Hard || meta.Del.Entries[1].Hard {
 		t.Fatalf("unexpected entries: %+v", meta.Del.Entries)
 	}
+}
+
+func TestReplyDelMsgStrictSoftDeleteUsesDeleteListDetailed(t *testing.T) {
+	defer func(prev bool) { globals.rejectEmptyHardDelete = prev }(globals.rejectEmptyHardDelete)
+	globals.rejectEmptyHardDelete = true
+
+	helper := TopicTestHelper{}
+	setUpDelTopic(t, &helper, "p2pSoftStrict", types.ModeCP2PD)
+	defer helper.tearDown()
+	user1 := helper.uids[0]
+
+	helper.mm.EXPECT().DeleteListDetailed("p2pSoftStrict", 1, user1, time.Duration(0), types.ZeroUid, user1,
+		[]types.Range{{Low: 7, Hi: 9}}, gomock.Any()).Return(&types.DeleteListResult{DelId: 1}, nil)
+
+	if err := helper.topic.replyDelMsg(helper.sessions[0], user1, false, delMsgRequest(&helper, false)); err != nil {
+		t.Fatalf("strict soft delete failed: %v", err)
+	}
+	helper.finish()
+	if helper.topic.delID != 1 {
+		t.Fatalf("expected delID=1, got %d", helper.topic.delID)
+	}
+	registerSessionVerifyOutputs(t, helper.results[0], []int{http.StatusOK})
 }

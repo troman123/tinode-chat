@@ -1241,6 +1241,8 @@ type Message struct {
 	rejectReplaceOfDeleted bool
 	refHeader              string
 	uniqueRefHeader        bool
+	atomicTopicUpdate      bool
+	topicUpdated           bool
 }
 
 // SetRejectReplaceOfDeleted enables transactional validation of head.replace targets.
@@ -1271,6 +1273,26 @@ func (m *Message) SetUniqueRefHeader(v bool) {
 // GetUniqueRefHeader reports whether per-topic ref_id uniqueness is enabled.
 func (m *Message) GetUniqueRefHeader() bool {
 	return m.uniqueRefHeader
+}
+
+// SetAtomicTopicUpdate requests that MessageSave update topics.seqid/touchedat in the same DB transaction.
+func (m *Message) SetAtomicTopicUpdate(v bool) {
+	m.atomicTopicUpdate = v
+}
+
+// GetAtomicTopicUpdate reports whether MessageSave should update topics.seqid/touchedat atomically.
+func (m *Message) GetAtomicTopicUpdate() bool {
+	return m.atomicTopicUpdate
+}
+
+// SetTopicUpdated marks that MessageSave already committed the topics.seqid/touchedat update.
+func (m *Message) SetTopicUpdated(v bool) {
+	m.topicUpdated = v
+}
+
+// GetTopicUpdated reports whether MessageSave already committed the topics.seqid/touchedat update.
+func (m *Message) GetTopicUpdated() bool {
+	return m.topicUpdated
 }
 
 // Range is a range of message SeqIDs. Low end is inclusive (closed), high end is exclusive (open): [Low, Hi).
@@ -1390,6 +1412,8 @@ type DelMessage struct {
 	// Strict hard-delete mode flags and outputs. Not serialized.
 	rejectEmptyHardDelete bool
 	refHeader             string
+	updateHighWaterMarks  bool
+	highWaterUpdated      bool
 	actualRanges          []Range
 	existingDelId         int
 	existingActor         string
@@ -1485,6 +1509,26 @@ func (dm *DelMessage) SetExistingRanges(r []Range) {
 // GetExistingRanges returns the authoritative deleted ranges for an idempotent 304 response.
 func (dm *DelMessage) GetExistingRanges() []Range {
 	return dm.existingRanges
+}
+
+// SetUpdateHighWaterMarks requests transactional topics.delid & subscriptions.delid updates in MessageDeleteList.
+func (dm *DelMessage) SetUpdateHighWaterMarks(v bool) {
+	dm.updateHighWaterMarks = v
+}
+
+// GetUpdateHighWaterMarks reports whether MessageDeleteList should update topics/subscriptions delid in-tx.
+func (dm *DelMessage) GetUpdateHighWaterMarks() bool {
+	return dm.updateHighWaterMarks
+}
+
+// SetHighWaterUpdated marks that MessageDeleteList committed topics/subscriptions delid atomically.
+func (dm *DelMessage) SetHighWaterUpdated(v bool) {
+	dm.highWaterUpdated = v
+}
+
+// GetHighWaterUpdated reports whether MessageDeleteList committed topics/subscriptions delid atomically.
+func (dm *DelMessage) GetHighWaterUpdated() bool {
+	return dm.highWaterUpdated
 }
 
 // DeleteListOpts carries optional configuration for strict hard deletes.
