@@ -220,3 +220,122 @@ func TestSenderRestrictionIsNotSerialized(t *testing.T) {
 		t.Fatalf("the sender restriction leaked into the serialized form: %s", encoded)
 	}
 }
+
+type strictDeleteAdapter struct {
+	adapter.Adapter
+
+	toDel          *types.DelMessage
+	returnErr      error
+	actualRanges   []types.Range
+	topicUpdated   int
+	subsUpdated    int
+	saveErr        error
+	saveCallOrder  []string
+	getDelReturn   []types.DelMessage
+	getDelHasMore  bool
+}
+
+func (a *strictDeleteAdapter) MessageSave(msg *types.Message) error {
+	a.saveCallOrder = append(a.saveCallOrder, "MessageSave")
+	return a.saveErr
+}
+
+func (a *strictDeleteAdapter) TopicUpdateOnMessage(topic string, msg *types.Message) error {
+	a.saveCallOrder = append(a.saveCallOrder, "TopicUpdateOnMessage")
+	return nil
+}
+
+func (a *strictDeleteAdapter) MessageDeleteList(topic string, toDel *types.DelMessage) error {
+	a.toDel = toDel
+	if a.returnErr == types.ErrNotModified && toDel != nil {
+		toDel.SetExistingDelId(3)
+		toDel.SetExistingRootSeq(10)
+		toDel.SetExistingActor(types.Uid(42).String())
+		toDel.SetExistingRanges([]types.Range{{Low: 10}})
+		return a.returnErr
+	}
+	if a.returnErr != nil {
+		return a.returnErr
+	}
+	if toDel != nil && len(a.actualRanges) > 0 {
+		toDel.SetActualRanges(a.actualRanges)
+	}
+	return nil
+}
+
+func (a *strictDeleteAdapter) TopicUpdate(topic string, update map[string]any) error {
+	a.topicUpdated++
+	return nil
+}
+
+func (a *strictDeleteAdapter) SubsUpdate(topic string, user types.Uid, update map[string]any) error {
+	a.subsUpdated++
+	return nil
+}
+
+func (a *strictDeleteAdapter) MessageGetDeleted(topic string, forUser types.Uid, opts *types.QueryOpt) ([]types.DelMessage, error) {
+	if opts != nil {
+		opts.HasMore = a.getDelHasMore
+	}
+	return a.getDelReturn, nil
+}
+
+func TestMessageSaveRunsBeforeTopicUpdateOnMessage(t *testing.T) {
+	a := &strictDeleteAdapter{saveErr: types.ErrTargetDeleted}
+	withStore(t, a, nil)
+
+	err, _ := Messages.Save(newMessage(), nil, false)
+	if err != types.ErrTargetDeleted {
+		t.Fatalf("got err %v, want ErrTargetDeleted", err)
+	}
+	if len(a.saveCallOrder) != 1 || a.saveCallOrder[0] != "MessageSave" {
+		t.Fatalf("TopicUpdateOnMessage must not run when MessageSave fails, got %v", a.saveCallOrder)
+	}
+}
+
+func TestDeleteListDetailedSkipsTopicUpdateOnErrorOr304(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"del_age", types.ErrDelAge},
+		{"not_modified", types.ErrNotModified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &strictDeleteAdapter{returnErr: tc.err}
+			withStore(t, a, nil)
+
+			res, err := Messages.DeleteListDetailed("p2pTest", 4, types.ZeroUid, 120*time.Second,
+				types.Uid(42), types.Uid(42), []types.Range{{Low: 10}},
+				&types.DeleteListOpts{RejectEmptyHardDelete: true, RefHeader: "x-att-ref"})
+			if err != tc.err {
+				t.Fatalf("got err %v, want %v", err, tc.err)
+			}
+			if a.topicUpdated != 0 || a.subsUpdated != 0 {
+				t.Fatalf("TopicUpdate/SubsUpdate must not run on %v (got %d/%d)", tc.err, a.topicUpdated, a.subsUpdated)
+			}
+			if tc.err == types.ErrNotModified && (res == nil || res.DelId != 3 || res.RootSeq != 10) {
+				t.Fatalf("expected authoritative 304 result, got %+v", res)
+			}
+		})
+	}
+}
+
+func TestGetDeletedEntriesReturnsHasMore(t *testing.T) {
+	a := &strictDeleteAdapter{
+		getDelReturn: []types.DelMessage{
+			{DelId: 1, Actor: types.Uid(42).String(), RootSeq: 5, SeqIdRanges: []types.Range{{Low: 5}}},
+		},
+		getDelHasMore: true,
+	}
+	withStore(t, a, nil)
+
+	entries, ranges, maxID, hasMore, err := Messages.GetDeletedEntries("p2pTest", types.Uid(42), &types.QueryOpt{Since: 1, Limit: 1})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(entries) != 1 || len(ranges) != 1 || maxID != 1 || !hasMore {
+		t.Fatalf("unexpected GetDeletedEntries output: entries=%d ranges=%d maxID=%d hasMore=%v",
+			len(entries), len(ranges), maxID, hasMore)
+	}
+}

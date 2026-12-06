@@ -219,6 +219,25 @@ var globals struct {
 	// Restrict hard deletes to the messages sent by the deleting user.
 	hardDeleteOwnOnly bool
 
+	// Reject empty/unmatched hard deletes with explicit errors instead of returning 200 OK,
+	// enforce strict edit-chain deletion, and disable silent soft-delete downgrade for non-deleters.
+	rejectEmptyHardDelete bool
+
+	// Reject message edits (head.replace) targeting a deleted or unauthorized message.
+	rejectReplaceOfDeleted bool
+
+	// Circuit breaker: when true, all hard-delete requests fail closed with 503.
+	// Configured via JSON field hard_delete_enabled (defaults to true).
+	hardDeleteDisabled bool
+
+	// Optional message header name copied into dellog.ref_id on hard delete (and messages.ref_id
+	// when unique_ref_header is true). Empty disables extraction.
+	dellogRefHeader string
+
+	// When true and dellog_ref_header is set, enforce per-topic uniqueness of the header value
+	// across all messages (live or deleted) via messages.ref_id.
+	uniqueRefHeader bool
+
 	// Optional external policy hook for authorizing creation of new P2P topics.
 	// Existing topics never call it: their access is governed by subscriptions.
 	p2pAuthorizer auth.P2PAuthorizer
@@ -339,6 +358,27 @@ type configType struct {
 	// Does not affect topic owners: owners can still moderate any message.
 	// Missing or false preserves the upstream behaviour.
 	HardDeleteOwnOnly bool `json:"hard_delete_own_only"`
+	// If true, hard deletes that match no eligible messages fail with explicit errors
+	// (422/403/404/304/400) instead of returning 200 OK, non-deleters are rejected with 403
+	// instead of silently downgraded to soft delete, edit chains are hard-deleted atomically,
+	// and delete logs include structured entries with pagination metadata.
+	// Missing or false preserves upstream behaviour.
+	RejectEmptyHardDelete bool `json:"reject_empty_hard_delete"`
+	// If true, publishing a replacement message (head.replace) whose target root message is
+	// missing, already deleted, or authored by another user is rejected inside a DB transaction.
+	// Missing or false preserves upstream behaviour.
+	RejectReplaceOfDeleted bool `json:"reject_replace_of_deleted"`
+	// Controls whether hard-deleting messages is enabled. Missing or true keeps hard deletes
+	// enabled (upstream default); explicit false rejects all hard deletes with 503 before
+	// permission checks.
+	HardDeleteEnabled *bool `json:"hard_delete_enabled"`
+	// Optional header key whose string value (up to 128 bytes) is recorded in dellog.ref_id
+	// on hard delete. Empty string disables extraction (upstream default).
+	DellogRefHeader string `json:"dellog_ref_header"`
+	// If true (and dellog_ref_header is non-empty), MessageSave records the extracted header
+	// value in messages.ref_id and rejects per-topic duplicates with 409.
+	// Missing or false preserves upstream behaviour.
+	UniqueRefHeader bool `json:"unique_ref_header"`
 	// Logical authentication handler which also implements auth.P2PAuthorizer.
 	// Empty preserves the upstream behaviour (new P2P topics are not externally checked).
 	P2PAuthorizer string `json:"p2p_authorizer"`
@@ -650,6 +690,30 @@ func main() {
 		// Say it out loud at startup. A misplaced config file leaves this feature silently
 		// off, and "nobody complained" is indistinguishable from "it is working".
 		logs.Info.Println("Hard delete restricted to messages sent by the deleting user")
+	}
+
+	globals.rejectEmptyHardDelete = config.RejectEmptyHardDelete
+	if globals.rejectEmptyHardDelete {
+		logs.Info.Println("Strict hard delete validation enabled (empty/unauthorized hard deletes rejected)")
+	}
+
+	globals.rejectReplaceOfDeleted = config.RejectReplaceOfDeleted
+	if globals.rejectReplaceOfDeleted {
+		logs.Info.Println("Replacing deleted or unauthorized messages will be rejected")
+	}
+
+	if config.HardDeleteEnabled != nil {
+		globals.hardDeleteDisabled = !*config.HardDeleteEnabled
+	}
+	if globals.hardDeleteDisabled {
+		logs.Info.Println("Hard delete of messages is disabled (circuit breaker active)")
+	}
+
+	globals.dellogRefHeader = strings.TrimSpace(config.DellogRefHeader)
+	globals.uniqueRefHeader = config.UniqueRefHeader
+	if globals.dellogRefHeader != "" {
+		logs.Info.Printf("Delete log reference header configured: %q (unique=%v)",
+			globals.dellogRefHeader, globals.uniqueRefHeader)
 	}
 
 	// Configuration of X-Frame-Options header.

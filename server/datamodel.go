@@ -574,10 +574,22 @@ func (src *MsgTopicSub) describe() string {
 	return s
 }
 
+// MsgDelEntry describes a single deletion transaction in {meta del}.
+type MsgDelEntry struct {
+	DelId   int        `json:"delid"`
+	Hard    bool       `json:"hard"`
+	Actor   string     `json:"actor,omitempty"`
+	RootSeq int        `json:"root_seq,omitempty"`
+	DelSeq  []MsgRange `json:"delseq,omitempty"`
+}
+
 // MsgDelValues describes request to delete messages.
 type MsgDelValues struct {
-	DelId  int        `json:"clear,omitempty"`
-	DelSeq []MsgRange `json:"delseq,omitempty"`
+	DelId     int           `json:"clear,omitempty"`
+	DelSeq    []MsgRange    `json:"delseq,omitempty"`
+	Entries   []MsgDelEntry `json:"entries,omitempty"`
+	HasMore   *bool         `json:"has_more,omitempty"`
+	ServerDel int           `json:"server_del,omitempty"`
 }
 
 // MsgServerCtrl is a server control message {ctrl}.
@@ -647,6 +659,8 @@ type MsgServerPres struct {
 	SeqId     int        `json:"seq,omitempty"`
 	DelId     int        `json:"clear,omitempty"`
 	DelSeq    []MsgRange `json:"delseq,omitempty"`
+	Hard      bool       `json:"hard,omitempty"`
+	RootSeq   int        `json:"root_seq,omitempty"`
 	AcsTarget string     `json:"tgt,omitempty"`
 	AcsActor  string     `json:"act,omitempty"`
 	// Acs or a delta Acs. Need to marshal it to json under a name different than 'acs'

@@ -120,7 +120,7 @@ func SenderFilterSql(column string, sender *t.Uid) (string, []any) {
 // client to hide messages which are still in the database -- precisely the deletion the
 // restriction just refused to perform.
 func DeleteLogRanges(toDel *t.DelMessage, deleted []t.Range) []t.Range {
-	if toDel.GetDeleteForSender() == nil {
+	if toDel.GetDeleteForSender() == nil && !toDel.GetRejectEmptyHardDelete() && toDel.GetNewerThan() == nil {
 		return toDel.SeqIdRanges
 	}
 	return deleted

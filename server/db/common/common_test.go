@@ -445,4 +445,17 @@ func TestDeleteLogRanges(t *testing.T) {
 	if got := DeleteLogRanges(restricted, actual); !reflect.DeepEqual(got, actual) {
 		t.Errorf("Restricted delete must log what was actually deleted, got %v", got)
 	}
+
+	// Strict mode or age-limited mode must also log only what was actually deleted.
+	strict := &types.DelMessage{SeqIdRanges: requested}
+	strict.SetRejectEmptyHardDelete(true)
+	if got := DeleteLogRanges(strict, actual); !reflect.DeepEqual(got, actual) {
+		t.Errorf("Strict delete must log what was actually deleted, got %v", got)
+	}
+
+	aged := &types.DelMessage{SeqIdRanges: requested}
+	aged.SetNewerThan(time.Now().Add(-2 * time.Minute))
+	if got := DeleteLogRanges(aged, actual); !reflect.DeepEqual(got, actual) {
+		t.Errorf("Age-limited delete must log what was actually deleted, got %v", got)
+	}
 }

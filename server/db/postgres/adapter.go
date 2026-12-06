@@ -502,10 +502,12 @@ func (a *adapter) CreateDb(reset bool) error {
 			"from"    BIGINT NOT NULL,
 			head      JSON,
 			content   JSON,
+			ref_id    TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY(id),
 			FOREIGN KEY(topic) REFERENCES topics(name)
 		);
-		CREATE UNIQUE INDEX messages_topic_seqid ON messages(topic, seqid);`); err != nil {
+		CREATE UNIQUE INDEX messages_topic_seqid ON messages(topic, seqid);
+		CREATE UNIQUE INDEX IF NOT EXISTS messages_topic_ref_id_uniq ON messages(topic, ref_id) WHERE ref_id <> '';`); err != nil {
 		return err
 	}
 
@@ -518,12 +520,18 @@ func (a *adapter) CreateDb(reset bool) error {
 			delid      INT NOT NULL,
 			low        INT NOT NULL,
 			hi         INT NOT NULL,
+			actor      BIGINT NOT NULL DEFAULT 0,
+			root_seq   INT NOT NULL DEFAULT 0,
+			ref_id     TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY(id),
 			FOREIGN KEY(topic) REFERENCES topics(name)
 		);
 		CREATE INDEX dellog_topic_delid_deletedfor ON dellog(topic,delid,deletedfor);
 		CREATE INDEX dellog_topic_deletedfor_low_hi ON dellog(topic,deletedfor,low,hi);
-		CREATE INDEX dellog_deletedfor ON dellog(deletedfor);`); err != nil {
+		CREATE INDEX dellog_deletedfor ON dellog(deletedfor);
+		CREATE INDEX IF NOT EXISTS dellog_topic_ref ON dellog(topic, ref_id) WHERE deletedfor = 0 AND ref_id <> '';
+		CREATE INDEX IF NOT EXISTS dellog_hard_ref ON dellog(id) WHERE deletedfor = 0 AND ref_id <> '';
+		CREATE INDEX IF NOT EXISTS dellog_ref_id_hard ON dellog(ref_id) WHERE deletedfor = 0 AND ref_id <> '';`); err != nil {
 		return err
 	}
 
@@ -2607,8 +2615,138 @@ func (a *adapter) FindOne(tag string) (string, error) {
 	return found, err
 }
 
+const maxRefIDBytes = 128
+
+func truncateRefID(s string) string {
+	if len(s) > maxRefIDBytes {
+		return s[:maxRefIDBytes]
+	}
+	return s
+}
+
+func extractRefIDFromHead(head t.KVMap, headerKey string) string {
+	if headerKey == "" || head == nil {
+		return ""
+	}
+	raw, ok := head[headerKey]
+	if !ok || raw == nil {
+		return ""
+	}
+	s, ok := raw.(string)
+	if !ok || s == "" {
+		return ""
+	}
+	return truncateRefID(s)
+}
+
+func parseReplaceString(s string) int {
+	if len(s) < 2 || s[0] != ':' {
+		return 0
+	}
+	seq, err := strconv.Atoi(s[1:])
+	if err != nil || seq <= 0 {
+		return 0
+	}
+	return seq
+}
+
+func parseReplaceSeqFromHead(head t.KVMap) int {
+	if head == nil {
+		return 0
+	}
+	raw, ok := head["replace"]
+	if !ok || raw == nil {
+		return 0
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return 0
+	}
+	return parseReplaceString(s)
+}
+
+func isRefDupe(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505" && pgErr.ConstraintName == "messages_topic_ref_id_uniq"
+	}
+	return isDupe(err) && strings.Contains(err.Error(), "messages_topic_ref_id_uniq")
+}
+
 // Messages
 func (a *adapter) MessageSave(msg *t.Message) error {
+	replaceSeq := 0
+	if msg.GetRejectReplaceOfDeleted() {
+		replaceSeq = parseReplaceSeqFromHead(msg.Head)
+	}
+	refID := ""
+	if msg.GetUniqueRefHeader() && msg.GetRefHeader() != "" {
+		refID = extractRefIDFromHead(msg.Head, msg.GetRefHeader())
+	}
+
+	fromInt := store.DecodeUid(t.ParseUid(msg.From))
+
+	if replaceSeq > 0 {
+		ctx, cancel := a.getContextForTx()
+		if cancel != nil {
+			defer cancel()
+		}
+		tx, err := a.db.BeginTx(ctx, pgx.TxOptions{})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				tx.Rollback(ctx)
+			}
+		}()
+
+		// Root-First FOR UPDATE lock serializes concurrent edits and recalls without deadlock.
+		var targetFrom int64
+		var targetDeletedAt *time.Time
+		err = tx.QueryRow(ctx,
+			`SELECT "from", deletedat FROM messages WHERE topic=$1 AND seqid=$2 FOR UPDATE`,
+			msg.Topic, replaceSeq).Scan(&targetFrom, &targetDeletedAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				err = t.ErrNotFound
+			}
+			return err
+		}
+		if targetDeletedAt != nil {
+			err = t.ErrTargetDeleted
+			return err
+		}
+		if targetFrom != fromInt {
+			err = t.ErrPermissionDenied
+			return err
+		}
+
+		var id int
+		if refID != "" {
+			err = tx.QueryRow(ctx,
+				`INSERT INTO messages(createdAt,updatedAt,seqid,topic,"from",head,content,ref_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+				msg.CreatedAt, msg.UpdatedAt, msg.SeqId, msg.Topic,
+				fromInt, msg.Head, common.ToJSON(msg.Content), refID).Scan(&id)
+		} else {
+			err = tx.QueryRow(ctx,
+				`INSERT INTO messages(createdAt,updatedAt,seqid,topic,"from",head,content) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+				msg.CreatedAt, msg.UpdatedAt, msg.SeqId, msg.Topic,
+				fromInt, msg.Head, common.ToJSON(msg.Content)).Scan(&id)
+		}
+		if err != nil {
+			if isRefDupe(err) {
+				err = t.ErrDuplicateRef
+			}
+			return err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return err
+		}
+		msg.SetUid(t.Uid(id))
+		return nil
+	}
+
 	ctx, cancel := a.getContext()
 	if cancel != nil {
 		defer cancel()
@@ -2616,15 +2754,27 @@ func (a *adapter) MessageSave(msg *t.Message) error {
 	// store assignes message ID, but we don't use it. Message IDs are not used anywhere.
 	// Using a sequential ID provided by the database.
 	var id int
-	err := a.db.QueryRow(ctx,
-		`INSERT INTO messages(createdAt,updatedAt,seqid,topic,"from",head,content) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-		msg.CreatedAt, msg.UpdatedAt, msg.SeqId, msg.Topic,
-		store.DecodeUid(t.ParseUid(msg.From)), msg.Head, common.ToJSON(msg.Content)).Scan(&id)
-	if err == nil {
-		// Replacing ID given by store by ID given by the DB.
-		msg.SetUid(t.Uid(id))
+	var err error
+	if refID != "" {
+		err = a.db.QueryRow(ctx,
+			`INSERT INTO messages(createdAt,updatedAt,seqid,topic,"from",head,content,ref_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+			msg.CreatedAt, msg.UpdatedAt, msg.SeqId, msg.Topic,
+			fromInt, msg.Head, common.ToJSON(msg.Content), refID).Scan(&id)
+	} else {
+		err = a.db.QueryRow(ctx,
+			`INSERT INTO messages(createdAt,updatedAt,seqid,topic,"from",head,content) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+			msg.CreatedAt, msg.UpdatedAt, msg.SeqId, msg.Topic,
+			fromInt, msg.Head, common.ToJSON(msg.Content)).Scan(&id)
 	}
-	return err
+	if err != nil {
+		if isRefDupe(err) {
+			return t.ErrDuplicateRef
+		}
+		return err
+	}
+	// Replacing ID given by store by ID given by the DB.
+	msg.SetUid(t.Uid(id))
+	return nil
 }
 
 func (a *adapter) MessageGetAll(topic string, forUser t.Uid, opts *t.QueryOpt) ([]t.Message, error) {
@@ -2699,19 +2849,28 @@ func (a *adapter) MessageGetDeleted(topic string, forUser t.Uid, opts *t.QueryOp
 	var limit = a.maxResults
 	var lower = 0
 	var upper = 1<<31 - 1
+	var groupByDelId = false
 
 	if opts != nil {
 		if opts.Since > 0 {
 			lower = opts.Since
 		}
-		if opts.Before > 1 {
-			// DelRange is inclusive-exclusive, while BETWEEN is inclusive-inclisive.
+		if opts.Before > 0 {
+			// DelRange is inclusive-exclusive, while BETWEEN is inclusive-inclusive.
 			upper = opts.Before - 1
 		}
 
 		if opts.Limit > 0 && opts.Limit < limit {
 			limit = opts.Limit
 		}
+		groupByDelId = opts.GroupByDelId
+	}
+
+	if lower > upper {
+		if opts != nil {
+			opts.HasMore = false
+		}
+		return nil, nil
 	}
 
 	// Fetch log of deletions
@@ -2719,6 +2878,89 @@ func (a *adapter) MessageGetDeleted(topic string, forUser t.Uid, opts *t.QueryOp
 	if cancel != nil {
 		defer cancel()
 	}
+
+	if groupByDelId {
+		rows, err := a.db.Query(ctx,
+			`WITH page_delids AS (
+				SELECT DISTINCT delid
+				  FROM dellog
+				 WHERE topic = $1 AND delid BETWEEN $2 AND $3
+				   AND (deletedfor = 0 OR deletedfor = $4)
+				 ORDER BY delid ASC
+				 LIMIT $5
+			),
+			selected_delids AS (
+				SELECT delid FROM page_delids ORDER BY delid ASC LIMIT $6
+			)
+			SELECT d.topic, d.deletedfor, d.delid, d.low, d.hi, d.actor, d.root_seq,
+			       (SELECT COUNT(*) FROM page_delids) > $6 AS has_more
+			  FROM dellog d
+			  JOIN selected_delids p ON p.delid = d.delid
+			 WHERE d.topic = $1 AND (d.deletedfor = 0 OR d.deletedfor = $4)
+			 ORDER BY d.delid ASC, d.id ASC`,
+			topic, lower, upper, store.DecodeUid(forUser), limit+1, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var dellog struct {
+			Topic      string
+			Deletedfor int64
+			Delid      int
+			Low        int
+			Hi         int
+			Actor      int64
+			RootSeq    int
+			HasMore    bool
+		}
+		var dmsgs []t.DelMessage
+		var dmsg t.DelMessage
+		hasMore := false
+		for rows.Next() {
+			if err = rows.Scan(&dellog.Topic, &dellog.Deletedfor, &dellog.Delid, &dellog.Low, &dellog.Hi,
+				&dellog.Actor, &dellog.RootSeq, &dellog.HasMore); err != nil {
+				dmsgs = nil
+				break
+			}
+			hasMore = dellog.HasMore
+
+			if dellog.Delid != dmsg.DelId {
+				if dmsg.DelId > 0 {
+					dmsgs = append(dmsgs, dmsg)
+				}
+				dmsg = t.DelMessage{
+					DelId:   dellog.Delid,
+					Topic:   dellog.Topic,
+					RootSeq: dellog.RootSeq,
+				}
+				if dellog.Deletedfor > 0 {
+					dmsg.DeletedFor = store.EncodeUid(dellog.Deletedfor).String()
+				}
+				if dellog.Actor > 0 {
+					dmsg.Actor = store.EncodeUid(dellog.Actor).String()
+				}
+			}
+			hi := dellog.Hi
+			if hi <= dellog.Low+1 {
+				hi = 0
+			}
+			dmsg.SeqIdRanges = append(dmsg.SeqIdRanges, t.Range{Low: dellog.Low, Hi: hi})
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		if err == nil {
+			if dmsg.DelId > 0 {
+				dmsgs = append(dmsgs, dmsg)
+			}
+			if opts != nil {
+				opts.HasMore = hasMore
+			}
+		}
+		return dmsgs, err
+	}
+
 	rows, err := a.db.Query(ctx, "SELECT topic,deletedfor,delid,low,hi FROM dellog WHERE topic=$1 AND delid BETWEEN $2 AND $3"+
 		" AND (deletedFor=0 OR deletedFor=$4) ORDER BY delid LIMIT $5",
 		topic, lower, upper, store.DecodeUid(forUser), limit)
@@ -2773,6 +3015,336 @@ func (a *adapter) MessageGetDeleted(topic string, forUser t.Uid, opts *t.QueryOp
 	return dmsgs, err
 }
 
+func lookupAlreadyHardDeleted(ctx context.Context, tx pgx.Tx, topic string, toDel *t.DelMessage) error {
+	if len(toDel.SeqIdRanges) == 0 {
+		return t.ErrNotFound
+	}
+	var overlapParts []string
+	args := []any{topic}
+	for _, r := range toDel.SeqIdRanges {
+		hi := r.Hi
+		if hi == 0 {
+			hi = r.Low + 1
+		}
+		overlapParts = append(overlapParts, "(low < ? AND hi > ?)")
+		args = append(args, hi, r.Low)
+	}
+	overlapSQL := strings.Join(overlapParts, " OR ")
+
+	query, qArgs := expandQuery(
+		`SELECT d.delid, d.low, d.hi, d.actor, d.root_seq
+		   FROM dellog d
+		  WHERE d.topic = ? AND d.deletedfor = 0
+		    AND d.delid IN (
+		        SELECT DISTINCT delid
+		          FROM dellog
+		         WHERE topic = ? AND deletedfor = 0 AND (`+overlapSQL+`)
+		    )
+		  ORDER BY d.delid ASC, d.id ASC`,
+		append([]any{topic}, args...)...)
+
+	rows, err := tx.Query(ctx, query, qArgs...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var (
+		delIDSet  = map[int]struct{}{}
+		firstDel  int
+		firstRoot int
+		firstAct  int64
+		ranges    []t.Range
+		rowCount  int
+	)
+	senderOnly := toDel.GetDeleteForSender()
+	var senderInt int64
+	if senderOnly != nil {
+		senderInt = store.DecodeUid(*senderOnly)
+	}
+
+	for rows.Next() {
+		var delid, low, hi, rootSeq int
+		var actor int64
+		if err = rows.Scan(&delid, &low, &hi, &actor, &rootSeq); err != nil {
+			return err
+		}
+		rowCount++
+		if senderOnly != nil && (actor == 0 || actor != senderInt) {
+			return t.ErrPermissionDenied
+		}
+		if _, seen := delIDSet[delid]; !seen {
+			delIDSet[delid] = struct{}{}
+			if firstDel == 0 {
+				firstDel = delid
+				firstRoot = rootSeq
+				firstAct = actor
+			}
+		}
+		if hi <= low+1 {
+			hi = 0
+		}
+		ranges = append(ranges, t.Range{Low: low, Hi: hi})
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if rowCount == 0 {
+		return t.ErrNotFound
+	}
+	if senderOnly != nil && len(delIDSet) > 1 {
+		return t.ErrMultiRootRecall
+	}
+
+	sort.Sort(t.RangeSorter(ranges))
+	ranges = t.RangeSorter(ranges).Normalize()
+
+	toDel.SetExistingDelId(firstDel)
+	toDel.SetExistingRootSeq(firstRoot)
+	if firstAct > 0 {
+		toDel.SetExistingActor(store.EncodeUid(firstAct).String())
+	}
+	toDel.SetExistingRanges(ranges)
+	return t.ErrNotModified
+}
+
+func messageHardDeleteStrict(ctx context.Context, tx pgx.Tx, topic string, toDel *t.DelMessage) error {
+	if len(toDel.SeqIdRanges) == 0 {
+		return t.ErrNotFound
+	}
+
+	rSql, rArgs := common.RangesToSql(toDel.SeqIdRanges)
+	discQuery, discArgs := expandQuery(
+		`SELECT m.seqid, m."from", m.createdat, m.deletedat, COALESCE(m.head->>'replace', '')
+		   FROM messages AS m
+		  WHERE m.topic = ? AND m.seqid `+rSql+`
+		  ORDER BY m.seqid ASC`,
+		append([]any{topic}, rArgs...)...)
+
+	rows, err := tx.Query(ctx, discQuery, discArgs...)
+	if err != nil {
+		return err
+	}
+	type discRow struct {
+		seqID      int
+		from       int64
+		createdAt  time.Time
+		deletedAt  *time.Time
+		replaceStr string
+	}
+	var discovered []discRow
+	for rows.Next() {
+		var r discRow
+		if err = rows.Scan(&r.seqID, &r.from, &r.createdAt, &r.deletedAt, &r.replaceStr); err != nil {
+			rows.Close()
+			return err
+		}
+		discovered = append(discovered, r)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if len(discovered) == 0 {
+		return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
+	}
+
+	var liveRows []discRow
+	var deletedRows []discRow
+	for _, r := range discovered {
+		if r.deletedAt == nil {
+			liveRows = append(liveRows, r)
+		} else {
+			deletedRows = append(deletedRows, r)
+		}
+	}
+
+	if len(liveRows) == 0 {
+		return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
+	}
+
+	rootSet := map[int]struct{}{}
+	for _, r := range liveRows {
+		rootSeq := parseReplaceString(r.replaceStr)
+		if rootSeq <= 0 {
+			rootSeq = r.seqID
+		}
+		rootSet[rootSeq] = struct{}{}
+	}
+	for _, r := range deletedRows {
+		var rootSeq int
+		err = tx.QueryRow(ctx,
+			`SELECT root_seq FROM dellog WHERE topic=$1 AND deletedfor=0 AND low <= $2 AND hi > $2 ORDER BY delid DESC LIMIT 1`,
+			topic, r.seqID).Scan(&rootSeq)
+		if err != nil || rootSeq <= 0 {
+			rootSeq = r.seqID
+		}
+		rootSet[rootSeq] = struct{}{}
+	}
+
+	roots := make([]int, 0, len(rootSet))
+	for rootSeq := range rootSet {
+		roots = append(roots, rootSeq)
+	}
+	sort.Ints(roots)
+
+	senderOnly := toDel.GetDeleteForSender()
+	if senderOnly != nil && len(roots) > 1 {
+		return t.ErrMultiRootRecall
+	}
+
+	var senderInt int64
+	if senderOnly != nil {
+		senderInt = store.DecodeUid(*senderOnly)
+	}
+	newerThan := toDel.GetNewerThan()
+	refHeader := toDel.GetRefHeader()
+
+	chainSeqSet := map[int]struct{}{}
+	refID := ""
+
+	for _, rootSeq := range roots {
+		// 1. Root-First FOR UPDATE lock.
+		var (
+			rSeq       int
+			rFrom      int64
+			rCreatedAt time.Time
+			rDeletedAt *time.Time
+			rRefID     string
+			rHeadRef   string
+		)
+		err = tx.QueryRow(ctx,
+			`SELECT seqid, "from", createdat, deletedat, COALESCE(ref_id, ''),
+			        CASE WHEN $3 <> '' AND head IS NOT NULL THEN COALESCE(head->>$3, '') ELSE '' END
+			   FROM messages
+			  WHERE topic=$1 AND seqid=$2
+			  FOR UPDATE`,
+			topic, rootSeq, refHeader).Scan(&rSeq, &rFrom, &rCreatedAt, &rDeletedAt, &rRefID, &rHeadRef)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return t.ErrNotFound
+			}
+			return err
+		}
+		if rDeletedAt != nil {
+			if len(roots) == 1 {
+				return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
+			}
+			continue
+		}
+
+		// 2. Ownership check BEFORE age check.
+		if senderOnly != nil && rFrom != senderInt {
+			return t.ErrPermissionDenied
+		}
+
+		// 3. Age check anchored to root message createdat.
+		if newerThan != nil && !rCreatedAt.After(*newerThan) {
+			return t.ErrDelAge
+		}
+
+		chainSeqSet[rSeq] = struct{}{}
+		if refID == "" {
+			if rRefID != "" {
+				refID = truncateRefID(rRefID)
+			} else if rHeadRef != "" {
+				refID = truncateRefID(rHeadRef)
+			}
+		}
+
+		// 4. Lock all live child edit rows of rootSeq in seqid ASC order.
+		childRows, err := tx.Query(ctx,
+			`SELECT seqid, COALESCE(ref_id, ''),
+			        CASE WHEN $3 <> '' AND head IS NOT NULL THEN COALESCE(head->>$3, '') ELSE '' END
+			   FROM messages
+			  WHERE topic=$1 AND head IS NOT NULL AND head->>'replace'=$2 AND deletedat IS NULL
+			  ORDER BY seqid ASC
+			  FOR UPDATE`,
+			topic, ":"+strconv.Itoa(rootSeq), refHeader)
+		if err != nil {
+			return err
+		}
+		for childRows.Next() {
+			var cSeq int
+			var cRefID, cHeadRef string
+			if err = childRows.Scan(&cSeq, &cRefID, &cHeadRef); err != nil {
+				childRows.Close()
+				return err
+			}
+			chainSeqSet[cSeq] = struct{}{}
+			if refID == "" {
+				if cRefID != "" {
+					refID = truncateRefID(cRefID)
+				} else if cHeadRef != "" {
+					refID = truncateRefID(cHeadRef)
+				}
+			}
+		}
+		if err = childRows.Err(); err != nil {
+			childRows.Close()
+			return err
+		}
+		childRows.Close()
+	}
+
+	if len(chainSeqSet) == 0 {
+		return lookupAlreadyHardDeleted(ctx, tx, topic, toDel)
+	}
+
+	seqIDs := make([]int, 0, len(chainSeqSet))
+	for seq := range chainSeqSet {
+		seqIDs = append(seqIDs, seq)
+	}
+	sort.Ints(seqIDs)
+	delRanges := t.SliceToRanges(seqIDs)
+
+	// Delete file links and hard-delete messages while preserving messages.ref_id.
+	where := "m.topic=?"
+	args := []any{topic}
+	delRSql, delRArgs := common.RangesToSql(delRanges)
+	where += " AND m.seqid " + delRSql
+	args = append(args, delRArgs...)
+
+	query, newargs := expandQuery(
+		"DELETE FROM filemsglinks AS fml USING messages AS m WHERE m.id=fml.msgid AND "+where,
+		args...)
+	if _, err = tx.Exec(ctx, query, newargs...); err != nil {
+		return err
+	}
+
+	query, newargs = expandQuery(
+		`UPDATE messages AS m SET deletedat=?,delid=?,"from"=0,head=NULL,content=NULL WHERE `+where,
+		t.TimeNow(), toDel.DelId, args)
+	if _, err = tx.Exec(ctx, query, newargs...); err != nil {
+		return err
+	}
+
+	actorInt := common.DecodeUidString(toDel.Actor)
+	recordedRootSeq := 0
+	if len(roots) == 1 {
+		recordedRootSeq = roots[0]
+	}
+
+	for _, rng := range delRanges {
+		hi := rng.Hi
+		if hi == 0 {
+			hi = rng.Low + 1
+		}
+		if _, err = tx.Exec(ctx,
+			"INSERT INTO dellog(topic,deletedfor,delid,low,hi,actor,root_seq,ref_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+			topic, int64(0), toDel.DelId, rng.Low, hi, actorInt, recordedRootSeq, refID); err != nil {
+			return err
+		}
+	}
+
+	toDel.SetActualRanges(delRanges)
+	toDel.RootSeq = recordedRootSeq
+	toDel.RefId = refID
+	return nil
+}
+
 func messageDeleteList(ctx context.Context, tx pgx.Tx, topic string, toDel *t.DelMessage) error {
 	var err error
 
@@ -2791,6 +3363,9 @@ func messageDeleteList(ctx context.Context, tx pgx.Tx, topic string, toDel *t.De
 	delRanges := toDel.SeqIdRanges
 
 	if toDel.DeletedFor == "" {
+		if toDel.GetRejectEmptyHardDelete() {
+			return messageHardDeleteStrict(ctx, tx, topic, toDel)
+		}
 		// Hard-deleting messages requires updates to the messages table.
 		where := "m.topic=? "
 		args := []any{topic}

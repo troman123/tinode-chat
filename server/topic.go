@@ -10,6 +10,7 @@ package main
 
 import (
 	"errors"
+	"net/http"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1019,17 +1020,59 @@ func (t *Topic) saveAndBroadcastMessage(msg *ClientComMessage, asUid types.Uid, 
 	}
 
 	markedReadBySender := false
+	saveMsg := &types.Message{
+		ObjHeader: types.ObjHeader{CreatedAt: msg.Timestamp},
+		SeqId:     t.lastID + 1,
+		Topic:     t.name,
+		From:      asUid.String(),
+		Head:      head,
+		Content:   content,
+	}
+	saveMsg.SetRejectReplaceOfDeleted(globals.rejectReplaceOfDeleted)
+	saveMsg.SetRefHeader(globals.dellogRefHeader)
+	saveMsg.SetUniqueRefHeader(globals.uniqueRefHeader)
+
 	if err, unreadUpdated := store.Messages.Save(
-		&types.Message{
-			ObjHeader: types.ObjHeader{CreatedAt: msg.Timestamp},
-			SeqId:     t.lastID + 1,
-			Topic:     t.name,
-			From:      asUid.String(),
-			Head:      head,
-			Content:   content,
-		}, attachments, (pud.modeGiven & pud.modeWant).IsReader()); err != nil {
+		saveMsg, attachments, (pud.modeGiven & pud.modeWant).IsReader()); err != nil {
 		logs.Warn.Printf("topic[%s]: failed to save message: %v", t.name, err)
-		msg.sess.queueOut(ErrUnknown(msg.Id, t.original(asUid), msg.Timestamp))
+		if msg.sess != nil {
+			switch err {
+			case types.ErrTargetDeleted:
+				reply := &ServerComMessage{
+					Ctrl: &MsgServerCtrl{
+						Id:        msg.Id,
+						Code:      http.StatusConflict, // 409
+						Text:      "target deleted",
+						Topic:     t.original(asUid),
+						Params:    map[string]any{"what": "target_deleted"},
+						Timestamp: msg.Timestamp,
+					},
+					Id:        msg.Id,
+					Timestamp: msg.Timestamp,
+				}
+				msg.sess.queueOut(reply)
+			case types.ErrDuplicateRef:
+				reply := &ServerComMessage{
+					Ctrl: &MsgServerCtrl{
+						Id:        msg.Id,
+						Code:      http.StatusConflict, // 409
+						Text:      "duplicate ref",
+						Topic:     t.original(asUid),
+						Params:    map[string]any{"what": "duplicate_ref"},
+						Timestamp: msg.Timestamp,
+					},
+					Id:        msg.Id,
+					Timestamp: msg.Timestamp,
+				}
+				msg.sess.queueOut(reply)
+			case types.ErrPermissionDenied:
+				msg.sess.queueOut(ErrPermissionDenied(msg.Id, t.original(asUid), msg.Timestamp))
+			case types.ErrNotFound:
+				msg.sess.queueOut(ErrNotFound(msg.Id, t.original(asUid), msg.Timestamp))
+			default:
+				msg.sess.queueOut(ErrUnknown(msg.Id, t.original(asUid), msg.Timestamp))
+			}
+		}
 
 		return err
 	} else {
@@ -3172,6 +3215,71 @@ func (t *Topic) replyGetDel(sess *Session, asUid types.Uid, req *MsgGetOpts, msg
 
 	// Check if the user has permission to read the topic data and the request is valid.
 	if userData := t.perUser[asUid]; (userData.modeGiven & userData.modeWant).IsReader() {
+		if globals.rejectEmptyHardDelete {
+			snapshotDelID := t.delID
+			effectiveUpper := snapshotDelID
+			if req != nil && req.BeforeId > 0 && req.BeforeId-1 < effectiveUpper {
+				effectiveUpper = req.BeforeId - 1
+			}
+			if effectiveUpper <= 0 {
+				sess.queueOut(NoContentParams(id, toriginal, now, incomingReqTs,
+					map[string]any{"what": "del", "del": effectiveUpper}))
+				return nil
+			}
+			storeOpts := msgOpts2storeOpts(req)
+			if storeOpts == nil {
+				storeOpts = &types.QueryOpt{}
+			}
+			storeOpts.Before = effectiveUpper + 1
+			storeOpts.GroupByDelId = true
+
+			dmsgs, ranges, delID, hasMore, err := store.Messages.GetDeletedEntries(t.name, asUid, storeOpts)
+			if err != nil {
+				sess.queueOut(ErrUnknownReply(msg, now))
+				return err
+			}
+
+			if len(dmsgs) > 0 {
+				entries := make([]MsgDelEntry, 0, len(dmsgs))
+				for i := range dmsgs {
+					dm := &dmsgs[i]
+					isHard := dm.DeletedFor == ""
+					entry := MsgDelEntry{
+						DelId:  dm.DelId,
+						Hard:   isHard,
+						DelSeq: rangeDeserialize(dm.SeqIdRanges),
+					}
+					if isHard {
+						if dm.Actor != "" {
+							entry.Actor = types.ParseUid(dm.Actor).UserId()
+						}
+						entry.RootSeq = dm.RootSeq
+					}
+					entries = append(entries, entry)
+				}
+				hm := hasMore
+				sess.queueOut(&ServerComMessage{
+					Meta: &MsgServerMeta{
+						Id:    id,
+						Topic: toriginal,
+						Del: &MsgDelValues{
+							DelId:     delID,
+							DelSeq:    rangeDeserialize(ranges),
+							Entries:   entries,
+							HasMore:   &hm,
+							ServerDel: effectiveUpper,
+						},
+						Timestamp: &now,
+					},
+				})
+				return nil
+			}
+
+			sess.queueOut(NoContentParams(id, toriginal, now, incomingReqTs,
+				map[string]any{"what": "del", "del": effectiveUpper}))
+			return nil
+		}
+
 		ranges, delID, err := store.Messages.GetDeleted(t.name, asUid, msgOpts2storeOpts(req))
 		if err != nil {
 			sess.queueOut(ErrUnknownReply(msg, now))
@@ -3211,6 +3319,15 @@ func (t *Topic) replyDelMsg(sess *Session, asUid types.Uid, asChan bool, msg *Cl
 
 	del := msg.Del
 
+	// Circuit breaker: reject all hard deletes BEFORE IsDeleter() check so neither
+	// deleters nor non-deleters can be silently downgraded to soft deletes.
+	if del.Hard && globals.hardDeleteDisabled {
+		reply := ErrServiceUnavailableReply(msg, now)
+		reply.Ctrl.Params = map[string]any{"what": "hard_delete_disabled"}
+		sess.queueOut(reply)
+		return types.ErrHardDeleteDisabled
+	}
+
 	pud := t.perUser[asUid]
 	if !(pud.modeGiven & pud.modeWant).IsDeleter() {
 		// User must have an R permission: if the user cannot read messages, he has
@@ -3220,21 +3337,37 @@ func (t *Topic) replyDelMsg(sess *Session, asUid types.Uid, asChan bool, msg *Cl
 			return errors.New("del.msg: permission denied")
 		}
 
+		if del.Hard && globals.rejectEmptyHardDelete {
+			reply := ErrPermissionDeniedReply(msg, now)
+			reply.Ctrl.Params = map[string]any{"what": "del_perm"}
+			sess.queueOut(reply)
+			return types.ErrPermissionDenied
+		}
+
 		// User has just the R permission, cannot hard-delete messages, silently
 		// switching to soft-deleting
 		del.Hard = false
 	}
 
 	var err error
+	var notFound bool
 	var ranges []types.Range
 	if len(del.DelSeq) == 0 {
 		err = errors.New("del.msg: no IDs to delete")
 	} else {
 		count := 0
 		for _, dq := range del.DelSeq {
-			if dq.LowId > t.lastID || dq.LowId < 0 || dq.HiId < 0 ||
+			if dq.LowId < 0 || dq.HiId < 0 ||
 				(dq.HiId > 0 && dq.LowId > dq.HiId) ||
 				(dq.LowId == 0 && dq.HiId == 0) {
+				err = errors.New("del.msg: invalid entry in list")
+				break
+			}
+			if dq.LowId > t.lastID {
+				if del.Hard && globals.rejectEmptyHardDelete {
+					notFound = true
+					break
+				}
 				err = errors.New("del.msg: invalid entry in list")
 				break
 			}
@@ -3256,18 +3389,22 @@ func (t *Topic) replyDelMsg(sess *Session, asUid types.Uid, asChan bool, msg *Cl
 			ranges = append(ranges, types.Range{Low: dq.LowId, Hi: dq.HiId})
 		}
 
-		if err == nil {
+		if err == nil && !notFound {
 			// Sort by Low ascending then by Hi descending.
 			sort.Sort(types.RangeSorter(ranges))
 			// Collapse overlapping ranges
 			ranges = types.RangeSorter(ranges).Normalize()
 		}
 
-		if count > defaultMaxDeleteCount && len(ranges) > 1 {
+		if err == nil && !notFound && count > defaultMaxDeleteCount && len(ranges) > 1 {
 			err = errors.New("del.msg: too many messages to delete")
 		}
 	}
 
+	if notFound {
+		sess.queueOut(ErrNotFoundReply(msg, now))
+		return types.ErrNotFound
+	}
 	if err != nil {
 		sess.queueOut(ErrMalformedReply(msg, now))
 		return err
@@ -3290,6 +3427,96 @@ func (t *Topic) replyDelMsg(sess *Session, asUid types.Uid, asChan bool, msg *Cl
 			senderOnly = asUid
 		}
 	}
+
+	if del.Hard && globals.rejectEmptyHardDelete {
+		res, delErr := store.Messages.DeleteListDetailed(
+			t.name, t.delID+1, forUser, age, senderOnly, asUid, ranges,
+			&types.DeleteListOpts{
+				RejectEmptyHardDelete: true,
+				RefHeader:             globals.dellogRefHeader,
+			})
+		if delErr != nil {
+			switch delErr {
+			case types.ErrDelAge:
+				reply := ErrPolicyReply(msg, now)
+				reply.Ctrl.Params = map[string]any{"what": "del_age"}
+				sess.queueOut(reply)
+			case types.ErrPermissionDenied:
+				reply := ErrPermissionDeniedReply(msg, now)
+				reply.Ctrl.Params = map[string]any{"what": "del_perm"}
+				sess.queueOut(reply)
+			case types.ErrMultiRootRecall:
+				reply := ErrMalformedReply(msg, now)
+				reply.Ctrl.Params = map[string]any{"what": "multi_root_recall"}
+				sess.queueOut(reply)
+			case types.ErrNotFound:
+				sess.queueOut(ErrNotFoundReply(msg, now))
+			case types.ErrNotModified:
+				reply := InfoNotModifiedReply(msg, now)
+				if res != nil {
+					actorUserID := ""
+					if res.Actor != "" {
+						actorUserID = types.ParseUid(res.Actor).UserId()
+					}
+					params := map[string]any{
+						"del":    res.DelId,
+						"delseq": rangeDeserialize(res.Ranges),
+					}
+					if res.RootSeq > 0 {
+						params["root_seq"] = res.RootSeq
+					}
+					if actorUserID != "" {
+						params["actor"] = actorUserID
+					}
+					reply.Ctrl.Params = params
+				}
+				sess.queueOut(reply)
+			default:
+				sess.queueOut(ErrUnknownReply(msg, now))
+			}
+			return delErr
+		}
+
+		// Increment Delete transaction ID only after confirmed deletion.
+		t.delID++
+		actualRanges := res.Ranges
+		dr := rangeDeserialize(actualRanges)
+		for uid, pud := range t.perUser {
+			pud.delID = t.delID
+			t.perUser[uid] = pud
+
+			if (pud.modeGiven & pud.modeWant).IsReader() {
+				unreadDeleted := calculateUnreadInRanges(pud.readID, t.lastID, actualRanges)
+				if unreadDeleted > 0 {
+					usersUpdateUnread(uid, -unreadDeleted, true)
+				}
+			}
+		}
+
+		actorUserID := asUid.UserId()
+		params := &presParams{
+			delID:   t.delID,
+			delSeq:  dr,
+			actor:   actorUserID,
+			hard:    true,
+			rootSeq: res.RootSeq,
+		}
+		filters := &presFilters{filterIn: types.ModeRead}
+		t.presSubsOnline("del", actorUserID, params, filters, sess.sid)
+		t.presSubsOffline("del", params, filters, nilPresFilters, sess.sid, true)
+
+		ctrlParams := map[string]any{
+			"del":    t.delID,
+			"delseq": dr,
+			"actor":  actorUserID,
+		}
+		if res.RootSeq > 0 {
+			ctrlParams["root_seq"] = res.RootSeq
+		}
+		sess.queueOut(NoErrParamsReply(msg, now, ctrlParams))
+		return nil
+	}
+
 	if err = store.Messages.DeleteList(t.name, t.delID+1, forUser, age, senderOnly, ranges); err != nil {
 		sess.queueOut(ErrUnknownReply(msg, now))
 		return err

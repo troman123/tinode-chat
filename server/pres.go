@@ -15,6 +15,8 @@ type presParams struct {
 	seqID     int
 	delID     int
 	delSeq    []MsgRange
+	hard      bool
+	rootSeq   int
 
 	// Uid who performed the action
 	actor string
@@ -315,9 +317,10 @@ func presUsersOfInterestOffline(uid types.Uid, subs []types.Subscription, what s
 // Case W.2: Messages hard-deleted, "del"
 func (t *Topic) presSubsOnline(what, src string, params *presParams, filter *presFilters, skipSid string) {
 	// If affected user is the same as the user making the change, clear 'who'
+	// unless this is a hard-delete presence where the explicit actor is preserved.
 	actor := params.actor
 	target := params.target
-	if actor == src {
+	if actor == src && !(what == "del" && params.hard) {
 		actor = ""
 	}
 
@@ -336,6 +339,8 @@ func (t *Topic) presSubsOnline(what, src string, params *presParams, filter *pre
 			SeqId:       params.seqID,
 			DelId:       params.delID,
 			DelSeq:      params.delSeq,
+			Hard:        params.hard,
+			RootSeq:     params.rootSeq,
 			FilterIn:    int(filter.filterIn),
 			FilterOut:   int(filter.filterOut),
 			SingleUser:  filter.singleUser,
@@ -444,12 +449,17 @@ func (t *Topic) presSubsOffline(what string, params *presParams,
 		user := uid.UserId()
 		actor := params.actor
 		target := params.target
-		if actor == user {
+		if actor == user && !(what == "del" && params.hard) {
 			actor = ""
 		}
 
 		if target == user {
 			target = ""
+		}
+
+		var offlineDelSeq []MsgRange
+		if params.hard {
+			offlineDelSeq = params.delSeq
 		}
 
 		globals.hub.routeSrv <- &ServerComMessage{
@@ -462,6 +472,9 @@ func (t *Topic) presSubsOffline(what string, params *presParams,
 				AcsTarget:   target,
 				SeqId:       params.seqID,
 				DelId:       params.delID,
+				DelSeq:      offlineDelSeq,
+				Hard:        params.hard,
+				RootSeq:     params.rootSeq,
 				FilterIn:    int(filterTarget.filterIn),
 				FilterOut:   int(filterTarget.filterOut),
 				SingleUser:  filterTarget.singleUser,

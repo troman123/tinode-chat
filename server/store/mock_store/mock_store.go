@@ -1057,6 +1057,21 @@ func (mr *MockMessagesPersistenceInterfaceMockRecorder) DeleteList(topic, delID,
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteList", reflect.TypeOf((*MockMessagesPersistenceInterface)(nil).DeleteList), topic, delID, forUser, msgDelAge, senderOnly, ranges)
 }
 
+// DeleteListDetailed mocks base method.
+func (m *MockMessagesPersistenceInterface) DeleteListDetailed(topic string, delID int, forUser types.Uid, msgDelAge time.Duration, senderOnly, actor types.Uid, ranges []types.Range, opts *types.DeleteListOpts) (*types.DeleteListResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteListDetailed", topic, delID, forUser, msgDelAge, senderOnly, actor, ranges, opts)
+	ret0, _ := ret[0].(*types.DeleteListResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteListDetailed indicates an expected call of DeleteListDetailed.
+func (mr *MockMessagesPersistenceInterfaceMockRecorder) DeleteListDetailed(topic, delID, forUser, msgDelAge, senderOnly, actor, ranges, opts interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteListDetailed", reflect.TypeOf((*MockMessagesPersistenceInterface)(nil).DeleteListDetailed), topic, delID, forUser, msgDelAge, senderOnly, actor, ranges, opts)
+}
+
 // GetAll mocks base method.
 func (m *MockMessagesPersistenceInterface) GetAll(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Message, error) {
 	m.ctrl.T.Helper()
@@ -1086,6 +1101,24 @@ func (m *MockMessagesPersistenceInterface) GetDeleted(topic string, forUser type
 func (mr *MockMessagesPersistenceInterfaceMockRecorder) GetDeleted(topic, forUser, opt interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDeleted", reflect.TypeOf((*MockMessagesPersistenceInterface)(nil).GetDeleted), topic, forUser, opt)
+}
+
+// GetDeletedEntries mocks base method.
+func (m *MockMessagesPersistenceInterface) GetDeletedEntries(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.DelMessage, []types.Range, int, bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDeletedEntries", topic, forUser, opt)
+	ret0, _ := ret[0].([]types.DelMessage)
+	ret1, _ := ret[1].([]types.Range)
+	ret2, _ := ret[2].(int)
+	ret3, _ := ret[3].(bool)
+	ret4, _ := ret[4].(error)
+	return ret0, ret1, ret2, ret3, ret4
+}
+
+// GetDeletedEntries indicates an expected call of GetDeletedEntries.
+func (mr *MockMessagesPersistenceInterfaceMockRecorder) GetDeletedEntries(topic, forUser, opt interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDeletedEntries", reflect.TypeOf((*MockMessagesPersistenceInterface)(nil).GetDeletedEntries), topic, forUser, opt)
 }
 
 // Save mocks base method.

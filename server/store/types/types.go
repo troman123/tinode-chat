@@ -52,6 +52,18 @@ const (
 	ErrInvalidResponse = StoreError("invalid response")
 	// ErrRedirected means the subscription request was redirected to another topic.
 	ErrRedirected = StoreError("redirected")
+	// ErrNotModified means the requested state change was already applied (idempotent).
+	ErrNotModified = StoreError("not modified")
+	// ErrDelAge means the target message exceeded the maximum allowed deletion age.
+	ErrDelAge = StoreError("delete age exceeded")
+	// ErrTargetDeleted means the target message of an edit/replace was already deleted.
+	ErrTargetDeleted = StoreError("target deleted")
+	// ErrDuplicateRef means the message reference header value is already in use in the topic.
+	ErrDuplicateRef = StoreError("duplicate ref")
+	// ErrMultiRootRecall means a non-owner hard delete attempted to span multiple independent messages.
+	ErrMultiRootRecall = StoreError("multi root recall")
+	// ErrHardDeleteDisabled means hard deletes are disabled by server configuration.
+	ErrHardDeleteDisabled = StoreError("hard delete disabled")
 )
 
 // Uid is a database-specific record id, suitable to be used as a primary key.
@@ -1224,6 +1236,41 @@ type Message struct {
 	From    string
 	Head    KVMap `json:"Head,omitempty" bson:",omitempty"`
 	Content any
+
+	// Runtime-only validation options (not serialized).
+	rejectReplaceOfDeleted bool
+	refHeader              string
+	uniqueRefHeader        bool
+}
+
+// SetRejectReplaceOfDeleted enables transactional validation of head.replace targets.
+func (m *Message) SetRejectReplaceOfDeleted(v bool) {
+	m.rejectReplaceOfDeleted = v
+}
+
+// GetRejectReplaceOfDeleted reports whether head.replace target validation is enabled.
+func (m *Message) GetRejectReplaceOfDeleted() bool {
+	return m.rejectReplaceOfDeleted
+}
+
+// SetRefHeader sets the header key used to extract ref_id.
+func (m *Message) SetRefHeader(h string) {
+	m.refHeader = h
+}
+
+// GetRefHeader returns the header key used to extract ref_id.
+func (m *Message) GetRefHeader() string {
+	return m.refHeader
+}
+
+// SetUniqueRefHeader enables per-topic uniqueness enforcement for ref_id.
+func (m *Message) SetUniqueRefHeader(v bool) {
+	m.uniqueRefHeader = v
+}
+
+// GetUniqueRefHeader reports whether per-topic ref_id uniqueness is enabled.
+func (m *Message) GetUniqueRefHeader() bool {
+	return m.uniqueRefHeader
 }
 
 // Range is a range of message SeqIDs. Low end is inclusive (closed), high end is exclusive (open): [Low, Hi).
@@ -1322,6 +1369,12 @@ type DelMessage struct {
 	DeletedFor  string
 	DelId       int
 	SeqIdRanges []Range
+	// Encoded UID (without 'usr' prefix) of the user who performed the hard delete.
+	Actor string `json:"Actor,omitempty" bson:",omitempty"`
+	// Root sequence ID of the deleted message (or edit chain).
+	RootSeq int `json:"RootSeq,omitempty" bson:",omitempty"`
+	// Optional opaque reference extracted from the configured header on hard delete.
+	RefId string `json:"RefId,omitempty" bson:",omitempty"`
 
 	// Delete messages newer than this value. Not serialized.
 	newerThan *time.Time
@@ -1333,6 +1386,15 @@ type DelMessage struct {
 	// granted per topic and says nothing about who sent a given message, so
 	// without this a user holding 'D' can hard-delete anybody's messages.
 	deleteForSender *Uid
+
+	// Strict hard-delete mode flags and outputs. Not serialized.
+	rejectEmptyHardDelete bool
+	refHeader             string
+	actualRanges          []Range
+	existingDelId         int
+	existingActor         string
+	existingRootSeq       int
+	existingRanges        []Range
 }
 
 // GetNewerThan returns a newerThan delete query parameter.
@@ -1355,6 +1417,91 @@ func (dm *DelMessage) SetDeleteForSender(uid Uid) {
 	dm.deleteForSender = &uid
 }
 
+// SetRejectEmptyHardDelete enables strict hard-delete validation and edit-chain atomicity.
+func (dm *DelMessage) SetRejectEmptyHardDelete(v bool) {
+	dm.rejectEmptyHardDelete = v
+}
+
+// GetRejectEmptyHardDelete reports whether strict hard-delete validation is enabled.
+func (dm *DelMessage) GetRejectEmptyHardDelete() bool {
+	return dm.rejectEmptyHardDelete
+}
+
+// SetRefHeader sets the header key whose value should be captured into dellog.ref_id.
+func (dm *DelMessage) SetRefHeader(h string) {
+	dm.refHeader = h
+}
+
+// GetRefHeader returns the configured header key for dellog.ref_id capture.
+func (dm *DelMessage) GetRefHeader() string {
+	return dm.refHeader
+}
+
+// SetActualRanges stores the actual deleted ranges produced by the adapter.
+func (dm *DelMessage) SetActualRanges(r []Range) {
+	dm.actualRanges = r
+}
+
+// GetActualRanges returns the actual deleted ranges produced by the adapter.
+func (dm *DelMessage) GetActualRanges() []Range {
+	return dm.actualRanges
+}
+
+// SetExistingDelId records the authoritative delID on an idempotent 304 response.
+func (dm *DelMessage) SetExistingDelId(id int) {
+	dm.existingDelId = id
+}
+
+// GetExistingDelId returns the authoritative delID for an idempotent 304 response.
+func (dm *DelMessage) GetExistingDelId() int {
+	return dm.existingDelId
+}
+
+// SetExistingActor records the authoritative actor UID string on an idempotent 304 response.
+func (dm *DelMessage) SetExistingActor(actor string) {
+	dm.existingActor = actor
+}
+
+// GetExistingActor returns the authoritative actor UID string for an idempotent 304 response.
+func (dm *DelMessage) GetExistingActor() string {
+	return dm.existingActor
+}
+
+// SetExistingRootSeq records the authoritative root_seq on an idempotent 304 response.
+func (dm *DelMessage) SetExistingRootSeq(seq int) {
+	dm.existingRootSeq = seq
+}
+
+// GetExistingRootSeq returns the authoritative root_seq for an idempotent 304 response.
+func (dm *DelMessage) GetExistingRootSeq() int {
+	return dm.existingRootSeq
+}
+
+// SetExistingRanges records the authoritative deleted ranges on an idempotent 304 response.
+func (dm *DelMessage) SetExistingRanges(r []Range) {
+	dm.existingRanges = r
+}
+
+// GetExistingRanges returns the authoritative deleted ranges for an idempotent 304 response.
+func (dm *DelMessage) GetExistingRanges() []Range {
+	return dm.existingRanges
+}
+
+// DeleteListOpts carries optional configuration for strict hard deletes.
+type DeleteListOpts struct {
+	RejectEmptyHardDelete bool
+	RefHeader             string
+}
+
+// DeleteListResult summarizes the authoritative outcome of a strict hard delete.
+type DeleteListResult struct {
+	DelId   int
+	Ranges  []Range
+	RootSeq int
+	Actor   string
+	RefId   string
+}
+
 // QueryOpt is options of a query, [since, before] - both ends inclusive (closed)
 type QueryOpt struct {
 	// Subscription query
@@ -1368,6 +1515,10 @@ type QueryOpt struct {
 	Limit int
 	// Ranges of IDs.
 	IdRanges []Range
+	// GroupByDelId requests atomic pagination by distinct delid in MessageGetDeleted.
+	GroupByDelId bool
+	// HasMore is populated by MessageGetDeleted when GroupByDelId is true.
+	HasMore bool
 }
 
 // TopicCat is an enum of topic categories.

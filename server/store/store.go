@@ -669,8 +669,12 @@ type MessagesPersistenceInterface interface {
 	Save(msg *types.Message, attachmentURLs []string, readBySender bool) (error, bool)
 	DeleteList(topic string, delID int, forUser types.Uid, msgDelAge time.Duration, senderOnly types.Uid,
 		ranges []types.Range) error
+	DeleteListDetailed(topic string, delID int, forUser types.Uid, msgDelAge time.Duration,
+		senderOnly types.Uid, actor types.Uid, ranges []types.Range,
+		opts *types.DeleteListOpts) (*types.DeleteListResult, error)
 	GetAll(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Message, error)
 	GetDeleted(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Range, int, error)
+	GetDeletedEntries(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.DelMessage, []types.Range, int, bool, error)
 }
 
 // messagesMapper is a concrete type implementing MessagesPersistenceInterface.
@@ -683,13 +687,15 @@ var Messages MessagesPersistenceInterface
 func (messagesMapper) Save(msg *types.Message, attachmentURLs []string, readBySender bool) (error, bool) {
 	msg.InitTimes()
 	msg.SetUid(Store.GetUid())
-	// Increment topic's or user's SeqId
-	err := adp.TopicUpdateOnMessage(msg.Topic, msg)
+	// Save message before updating topic's SeqId so validation rejections (e.g. 409
+	// target_deleted or duplicate_ref) do not advance topics.seqid in the database.
+	err := adp.MessageSave(msg)
 	if err != nil {
 		return err, false
 	}
 
-	err = adp.MessageSave(msg)
+	// Increment topic's or user's SeqId
+	err = adp.TopicUpdateOnMessage(msg.Topic, msg)
 	if err != nil {
 		return err, false
 	}
@@ -780,6 +786,84 @@ func (messagesMapper) DeleteList(topic string, delID int, forUser types.Uid, msg
 	return err
 }
 
+// DeleteListDetailed deletes messages with strict validation, edit-chain expansion, and
+// authoritative result metadata. Topic/Sub DelId is updated ONLY when err == nil and at least
+// one message range was actually deleted.
+func (messagesMapper) DeleteListDetailed(topic string, delID int, forUser types.Uid, msgDelAge time.Duration,
+	senderOnly types.Uid, actor types.Uid, ranges []types.Range,
+	opts *types.DeleteListOpts) (*types.DeleteListResult, error) {
+	var toDel *types.DelMessage
+	if delID > 0 {
+		toDel = &types.DelMessage{
+			Topic:       topic,
+			DelId:       delID,
+			DeletedFor:  forUser.String(),
+			SeqIdRanges: ranges,
+		}
+		if !actor.IsZero() {
+			toDel.Actor = actor.String()
+		}
+		toDel.SetUid(Store.GetUid())
+		toDel.InitTimes()
+		if msgDelAge > 0 {
+			toDel.SetNewerThan(toDel.CreatedAt.Add(-msgDelAge))
+		}
+		if !senderOnly.IsZero() {
+			toDel.SetDeleteForSender(senderOnly)
+		}
+		if opts != nil {
+			toDel.SetRejectEmptyHardDelete(opts.RejectEmptyHardDelete)
+			toDel.SetRefHeader(opts.RefHeader)
+		}
+	}
+
+	err := adp.MessageDeleteList(topic, toDel)
+	if err != nil {
+		if err == types.ErrNotModified && toDel != nil {
+			return &types.DeleteListResult{
+				DelId:   toDel.GetExistingDelId(),
+				Ranges:  toDel.GetExistingRanges(),
+				RootSeq: toDel.GetExistingRootSeq(),
+				Actor:   toDel.GetExistingActor(),
+			}, err
+		}
+		return nil, err
+	}
+
+	var deletedRanges []types.Range
+	if toDel != nil {
+		deletedRanges = toDel.GetActualRanges()
+		if len(deletedRanges) == 0 && !toDel.GetRejectEmptyHardDelete() {
+			deletedRanges = ranges
+		}
+	}
+
+	if delID > 0 {
+		if toDel != nil && toDel.GetRejectEmptyHardDelete() && len(deletedRanges) == 0 {
+			return nil, types.ErrNotFound
+		}
+		// Record ID of the delete transaction
+		if err = adp.TopicUpdate(topic, map[string]any{"DelId": delID}); err != nil {
+			return nil, err
+		}
+		// Soft-deleting updates one subscription, hard-deleting updates all.
+		if err = adp.SubsUpdate(topic, forUser, map[string]any{"DelId": delID}); err != nil {
+			return nil, err
+		}
+	}
+
+	res := &types.DeleteListResult{
+		DelId:  delID,
+		Ranges: deletedRanges,
+	}
+	if toDel != nil {
+		res.RootSeq = toDel.RootSeq
+		res.Actor = toDel.Actor
+		res.RefId = toDel.RefId
+	}
+	return res, nil
+}
+
 // GetAll returns multiple messages.
 func (messagesMapper) GetAll(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Message, error) {
 	return adp.MessageGetAll(topic, forUser, opt)
@@ -806,6 +890,37 @@ func (messagesMapper) GetDeleted(topic string, forUser types.Uid, opt *types.Que
 	ranges = types.RangeSorter(ranges).Normalize()
 
 	return ranges, maxID, nil
+}
+
+// GetDeletedEntries returns structured per-delid entries alongside backward-compatible
+// flattened ranges, max DelId, and whether additional pages exist.
+func (messagesMapper) GetDeletedEntries(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.DelMessage, []types.Range, int, bool, error) {
+	if opt == nil {
+		opt = &types.QueryOpt{}
+	}
+	opt.GroupByDelId = true
+	opt.HasMore = false
+
+	dmsgs, err := adp.MessageGetDeleted(topic, forUser, opt)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+
+	var ranges []types.Range
+	var maxID int
+	for i := range dmsgs {
+		dm := &dmsgs[i]
+		if dm.DelId > maxID {
+			maxID = dm.DelId
+		}
+		ranges = append(ranges, dm.SeqIdRanges...)
+	}
+	if len(ranges) > 0 {
+		sort.Sort(types.RangeSorter(ranges))
+		ranges = types.RangeSorter(ranges).Normalize()
+	}
+
+	return dmsgs, ranges, maxID, opt.HasMore, nil
 }
 
 // Registered authentication handlers.
